@@ -212,6 +212,15 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- Mel feature extractor ---
     p.add_argument("--num-mel-bins", type=int, default=128,
                    help="Number of mel filter banks (128 for Whisper-style).")
+    # --- EmbeddingGemma 2 backbone (selected when --base-model-path is one) ---
+    p.add_argument("--text-prompt", default=None,
+                   help="Hotword prompt for an EmbeddingGemma 2 backbone "
+                        "(default: the model's document prompt).")
+    p.add_argument("--finetune-audio-encoder", action="store_true",
+                   help="EmbeddingGemma 2 only: also train the audio encoder and its "
+                        "projection; the language model and text side stay frozen.")
+    p.add_argument("--backbone-lr", type=float, default=1e-5,
+                   help="Peak learning rate for the fine-tuned audio encoder.")
     return p
 
 
@@ -337,6 +346,8 @@ def _save_adapter(audio_tower, text_tower, embed_dim: int, path: Path):
         "text_pool": _unwrap(text_tower).pool.state_dict(),
         "embed_dim": embed_dim,
     }
+    if getattr(aw, "finetune", False):
+        ckpt.update(aw.backbone_state())
     torch.save(ckpt, path)
     logger.info("Saved adapter checkpoint → %s", path)
 
@@ -351,6 +362,10 @@ def _load_adapter(audio_tower, text_tower, path: Path):
     tw = _unwrap(text_tower)
     if "text_pool" in ckpt:
         tw.pool.load_state_dict(ckpt["text_pool"])
+    if "audio_encoder" in ckpt:
+        from rag_asr.gemma_embed import load_audio_backbone
+
+        load_audio_backbone(aw.backbone, ckpt)
     logger.info("Loaded adapter checkpoint ← %s", path)
 
 
@@ -471,6 +486,12 @@ def train(args: argparse.Namespace):
         logger.info("Args: %s", json.dumps(vars(args), indent=2))
     logger.info("DDP rank %d/%d on cuda:%d", rank, world_size, local_rank)
 
+    from rag_asr.gemma_embed import is_gemma_checkpoint
+
+    is_gemma = is_gemma_checkpoint(args.base_model_path)
+    if is_gemma and args.fp16:
+        raise SystemExit("--fp16 yields NaN with EmbeddingGemma 2; it already runs in bfloat16")
+
     # ------------------------------------------------------------------
     # 1. Build training CutSet and dataset
     # ------------------------------------------------------------------
@@ -505,8 +526,15 @@ def train(args: argparse.Namespace):
     train_dataset = HotwordsRetrievalDataset(
         train_cuts, max_duration_s=args.max_duration_s
     )
-    fbank_extractor = WhisperFbank(WhisperFbankConfig(num_filters=args.num_mel_bins))
-    collate_fn = retrieval_collate_fn_factory(fbank_extractor)
+    if is_gemma:
+        from rag_asr.gemma_embed import gemma_collate_fn_factory, load_gemma
+
+        logger.info("Loading EmbeddingGemma 2 from %s…", args.base_model_path)
+        gemma_model, gemma_processor = load_gemma(args.base_model_path, device)
+        collate_fn = gemma_collate_fn_factory(gemma_processor)
+    else:
+        fbank_extractor = WhisperFbank(WhisperFbankConfig(num_filters=args.num_mel_bins))
+        collate_fn = retrieval_collate_fn_factory(fbank_extractor)
 
     train_sampler = DistributedSampler(
         train_dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True,
@@ -541,30 +569,46 @@ def train(args: argparse.Namespace):
     # ------------------------------------------------------------------
     # 2. Load base model (frozen), build towers
     # ------------------------------------------------------------------
-    logger.info("Loading base model from %s…", args.base_model_path)
     from rag_asr.dual_tower import (
         AmphionAudioTower,
         AmphionTextTower,
         per_positive_infonce_loss,
     )
-    from rag_asr.model_loader import load_base_model, load_tokenizer
 
-    base_model = load_base_model(args.base_model_path, device, dtype=torch.float16)
-    tokenizer = load_tokenizer(args.base_model_path)
+    if is_gemma:
+        from rag_asr.gemma_embed import DEFAULT_TEXT_PROMPT, PromptTokenizer, build_gemma_towers
 
-    audio_tower = AmphionAudioTower(
-        base_model,
-        embed_dim=args.embed_dim,
-        adapter_hidden_dim=args.adapter_hidden_dim,
-        dropout=args.dropout,
-    ).to(device)
+        audio_tower, text_tower = build_gemma_towers(
+            gemma_model, adapter_hidden_dim=args.adapter_hidden_dim, dropout=args.dropout,
+            finetune_audio=args.finetune_audio_encoder,
+        )
+        audio_tower, text_tower = audio_tower.to(device), text_tower.to(device)
+        # Embeddings keep Gemma's width; --embed-dim does not apply.
+        args.embed_dim = audio_tower.embed_dim
+        tokenizer = PromptTokenizer(
+            gemma_processor.tokenizer,
+            DEFAULT_TEXT_PROMPT if args.text_prompt is None else args.text_prompt,
+        )
+    else:
+        logger.info("Loading base model from %s…", args.base_model_path)
+        from rag_asr.model_loader import load_base_model, load_tokenizer
 
-    text_tower = AmphionTextTower(
-        base_model,
-        embed_dim=args.embed_dim,
-        adapter_hidden_dim=args.adapter_hidden_dim,
-        dropout=args.dropout,
-    ).to(device)
+        base_model = load_base_model(args.base_model_path, device, dtype=torch.float16)
+        tokenizer = load_tokenizer(args.base_model_path)
+
+        audio_tower = AmphionAudioTower(
+            base_model,
+            embed_dim=args.embed_dim,
+            adapter_hidden_dim=args.adapter_hidden_dim,
+            dropout=args.dropout,
+        ).to(device)
+
+        text_tower = AmphionTextTower(
+            base_model,
+            embed_dim=args.embed_dim,
+            adapter_hidden_dim=args.adapter_hidden_dim,
+            dropout=args.dropout,
+        ).to(device)
 
     # Resume from checkpoint if requested
     if args.resume:
@@ -602,7 +646,16 @@ def train(args: argparse.Namespace):
         + _tower_trainable_params(text_tower)
         + ([log_scale] if args.learnable_temperature else [])
     )
-    optimizer = AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+    param_groups = [{"params": trainable_params}]
+    if getattr(_unwrap(audio_tower), "finetune", False):
+        backbone_params = [p for p in _unwrap(audio_tower).parameters()
+                           if p.requires_grad and not any(p is q for q in trainable_params)]
+        param_groups.append({"params": backbone_params, "lr": args.backbone_lr})
+        trainable_params = trainable_params + backbone_params
+        if is_main:
+            logger.info("Fine-tuning audio encoder: %s parameters at peak lr %.1e",
+                        f"{sum(p.numel() for p in backbone_params):,}", args.backbone_lr)
+    optimizer = AdamW(param_groups, lr=args.lr, weight_decay=args.weight_decay)
     total_steps = len(train_loader) * args.epochs
 
     # Warmup steps: explicit --warmup-steps takes priority over --warmup-ratio
@@ -747,6 +800,9 @@ def train(args: argparse.Namespace):
                             continue
                         neg_ids = vd["ids_cpu"][sampled].to(device)
                         neg_mask = vd["mask_cpu"][sampled].to(device)
+                        # The vocab is padded to its longest word; trim to this sample's longest.
+                        width = int(neg_mask.sum(dim=1).max())
+                        neg_ids, neg_mask = neg_ids[:, :width], neg_mask[:, :width]
                         neg_embs = text_tower(neg_ids, neg_mask)
                         idx_t = torch.tensor(pair_idx, dtype=torch.long, device=device)
                         batch_idx_t = torch.tensor(
@@ -771,6 +827,9 @@ def train(args: argparse.Namespace):
                     return p_embs.new_zeros(())
                 neg_ids = vd["ids_cpu"][sampled].to(device)
                 neg_mask = vd["mask_cpu"][sampled].to(device)
+                # The vocab is padded to its longest word; trim to this sample's longest.
+                width = int(neg_mask.sum(dim=1).max())
+                neg_ids, neg_mask = neg_ids[:, :width], neg_mask[:, :width]
                 neg_embs = text_tower(neg_ids, neg_mask)
                 return per_positive_infonce_loss(
                     a_embs_unique[valid_batch_idx_t],
