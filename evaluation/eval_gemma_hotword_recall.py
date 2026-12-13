@@ -62,6 +62,61 @@ def load_items(sup_path: str, rec_path: str, *, require_clean_pass: bool, limit:
     return items
 
 
+def load_bench_items(record_paths: list[str], audio_index: str, data_root: str, *, limit: int | None):
+    """hotword_bench asr_hotwords records; gold words are ``metadata.bias_lists.gold``."""
+    import gzip
+    import json
+
+    audio = {}
+    with gzip.open(audio_index, "rt", encoding="utf-8") as f:
+        for line in f:
+            d = json.loads(line)
+            audio[d["cut_id"]] = (str(Path(data_root) / d["relative_path"]), d["duration"])
+    items = []
+    for path in record_paths:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                d = json.loads(line)
+                wav, duration = audio[d["audio_slots"][0]["ref"]["cut_id"]]
+                items.append({
+                    "id": d["id"],
+                    "audio": wav,
+                    "start": 0.0,
+                    "duration": duration,
+                    "hotwords": list(d["metadata"]["bias_lists"]["gold"]),
+                })
+                if limit and len(items) >= limit:
+                    break
+        if limit and len(items) >= limit:
+            break
+    logger.info("loaded %d bench items from %d record files", len(items), len(record_paths))
+    return items
+
+
+def load_jsonl_items(path: str, *, limit: int | None):
+    """Plain JSONL: ``audio`` (path) required; ``id``, ``start``, ``duration``, ``hotwords`` optional."""
+    import gzip
+    import json
+
+    items = []
+    with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8") as f:
+        for n, line in enumerate(f):
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            items.append({
+                "id": d.get("id") or f"{n:09d}",
+                "audio": d["audio"],
+                "start": float(d.get("start") or 0.0),
+                "duration": d.get("duration"),
+                "hotwords": list(d.get("hotwords") or []),
+            })
+            if limit and len(items) >= limit:
+                break
+    logger.info("loaded %d items from %s", len(items), path)
+    return items
+
+
 def load_audio_16k(item: dict) -> np.ndarray:
     import librosa
     import soundfile as sf
@@ -69,7 +124,8 @@ def load_audio_16k(item: dict) -> np.ndarray:
     with sf.SoundFile(item["audio"]) as f:
         sr = f.samplerate
         f.seek(int(item["start"] * sr))
-        audio = f.read(int(item["duration"] * sr), dtype="float32", always_2d=True)
+        frames = -1 if item.get("duration") is None else int(item["duration"] * sr)
+        audio = f.read(frames, dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
     if sr != 16000:
         audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
@@ -91,8 +147,14 @@ def main() -> None:
                    help="Tower weights from rag_asr.train (best_adapter.pt / last_adapter.pt); "
                         "omit for zero-shot")
     p.add_argument("--hotword-pool-file", required=True)
-    p.add_argument("--supervisions", required=True)
-    p.add_argument("--recordings", required=True)
+    p.add_argument("--supervisions", help="Lhotse supervisions (with --recordings)")
+    p.add_argument("--recordings")
+    p.add_argument("--bench-records", nargs="+",
+                   help="hotword_bench records/*.jsonl.gz instead of Lhotse manifests")
+    p.add_argument("--bench-audio-index", help="hotword_bench audio-index.jsonl.gz")
+    p.add_argument("--jsonl", help="Plain JSONL input: audio (path) [, id, start, duration, hotwords]")
+    p.add_argument("--data-root", default="/workspace/data",
+                   help="Root that audio-index relative_path is under")
     p.add_argument("--output", required=True, help="Output hw_map JSONL path")
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--dim", type=int, default=768, choices=[128, 256, 512, 768],
@@ -106,8 +168,18 @@ def main() -> None:
     p.add_argument("--limit", type=int, default=None)
     args = p.parse_args()
 
-    items = load_items(args.supervisions, args.recordings,
-                       require_clean_pass=args.require_clean_pass, limit=args.limit)
+    if args.jsonl:
+        items = load_jsonl_items(args.jsonl, limit=args.limit)
+    elif args.bench_records:
+        if not args.bench_audio_index:
+            p.error("--bench-records needs --bench-audio-index")
+        items = load_bench_items(args.bench_records, args.bench_audio_index, args.data_root,
+                                 limit=args.limit)
+    elif args.supervisions and args.recordings:
+        items = load_items(args.supervisions, args.recordings,
+                           require_clean_pass=args.require_clean_pass, limit=args.limit)
+    else:
+        p.error("give --supervisions and --recordings, --bench-records, or --jsonl")
     with open(args.hotword_pool_file, encoding="utf-8") as f:
         pool = sorted({line.strip() for line in f if line.strip()})
     logger.info("hotword pool: %s (%d words), prompt=%r, dim=%d, adapter=%s",
@@ -130,14 +202,15 @@ def main() -> None:
                 logger.warning("skipping %s: %s", it["id"], e)
         if not batch:
             continue
-        top = (embedder.encode_audios(wavs) @ pool_embs.T).topk(top_k, dim=1).indices.cpu().tolist()
-        for it, idx in zip(batch, top):
+        top = (embedder.encode_audios(wavs) @ pool_embs.T).topk(top_k, dim=1)
+        for it, idx, sc in zip(batch, top.indices.cpu().tolist(), top.values.float().cpu().tolist()):
             retrieved = [pool[j] for j in idx]
             real = it["hotwords"]
             real_lower = {h.lower() for h in real}
             hw_map[it["id"]] = {
                 "id": it["id"],
                 "retrieved": retrieved,
+                "scores": [round(x, 5) for x in sc],
                 "all": sorted(set(retrieved) | set(real)),
                 "real": real,
                 "distractor": [w for w in retrieved if w.lower() not in real_lower],
