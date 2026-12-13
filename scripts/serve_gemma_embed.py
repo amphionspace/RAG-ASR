@@ -10,10 +10,12 @@ texts into L2-normalised vectors in the same space, so recall is a dot product o
     POST /embed/texts   {"texts": [str, ...]}
                         -> {"dim": 768, "count": N, "embeddings_f32_base64": str}  (N x dim, row-major, float32 LE)
 
-usage: python scripts/serve_gemma_embed.py --adapter-ckpt CK [--model-path DIR] [--port 8120] [--cuda-graphs]
+usage: python scripts/serve_gemma_embed.py --adapter-ckpt CK [--model-path DIR] [--port 8120] [--cuda-graphs] [--compile-text]
 
 --cuda-graphs (recommended): /embed/audio runs as one CUDA graph per length bucket (rag_asr.gemma_graph);
 p50 ~17 ms instead of ~74 ms, captured in seconds at start-up.
+--compile-text (recommended): /embed/texts through fixed-shape torch.compile (rag_asr.gemma_text_compiled);
+100k words 23 s -> ~6.5 s, a 512-word request ~25 ms; adds ~2 min to start-up.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ MIN_AUDIO_SAMPLES = 1600  # 0.1 s
 app = FastAPI(title="RAG-ASR Gemma embedder")
 _embedder: Any = None
 _graph: Any = None  # GraphAudioEncoder when --cuda-graphs
+_text: Any = None  # CompiledTextEncoder when --compile-text
 _lock = threading.Lock()  # one GPU; requests run one at a time
 _info: dict[str, Any] = {}
 
@@ -99,7 +102,8 @@ def embed_texts(payload: dict = Body(...)):
     emb = _require_embedder()
     texts = _texts(payload)
     with _lock:
-        mat = emb.encode_texts(texts, batch_size=app.state.max_texts).float().numpy()
+        mat = (_text.encode(texts) if _text is not None
+               else emb.encode_texts(texts, batch_size=app.state.max_texts)).float().numpy()
     return {"dim": int(mat.shape[1]), "count": int(mat.shape[0]), "embeddings_f32_base64": _b64(mat)}
 
 
@@ -112,8 +116,8 @@ def _sha256(path: str) -> str:
 
 
 def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = False,
-         cuda_graphs: bool = False) -> None:
-    global _embedder, _graph
+         cuda_graphs: bool = False, compile_text: bool = False) -> None:
+    global _embedder, _graph, _text
     import torch
     from rag_asr.gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
 
@@ -135,11 +139,19 @@ def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = 
                                               for s in (0.5, 3.3, 9.7, 29.9)])
         if chk["inputs_match"] != chk["n"] or chk["cos_min"] < 0.999:
             raise RuntimeError(f"CUDA-graph audio path disagrees with the stock path: {chk}")
+    if compile_text:
+        from rag_asr.gemma_text_compiled import CompiledTextEncoder
+
+        _text = CompiledTextEncoder(emb)  # compiles 8 shapes, ~2 min
+        chk = _text.check_against_stock(["warm-up", "北京大学", "Humuya River", "สวัสดี", "x" * 40])
+        if chk["cos_min"] < 0.99:  # bf16 noise reaches ~0.992 on 100k words
+            raise RuntimeError(f"compiled text path disagrees with the stock path: {chk}")
     adapter_sha = _sha256(adapter_ckpt)
     _info.update(dim=emb.dim, model_path=model_path, adapter_sha256=adapter_sha, text_prompt=DEFAULT_TEXT_PROMPT,
                  # Text vectors cached by the caller are valid only for this exact model + adapter.
                  model_fingerprint=f"embeddinggemma-2:{adapter_sha[:16]}:{emb.dim}",
-                 audio_path="cuda_graphs" if cuda_graphs else ("compiled" if compile_model else "eager"))
+                 audio_path="cuda_graphs" if cuda_graphs else ("compiled" if compile_model else "eager"),
+                 text_path="compiled" if compile_text or compile_model else "eager")
     _embedder = emb
 
 
@@ -156,11 +168,15 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--max-texts", type=int, default=512)
     ap.add_argument("--compile", action="store_true", help="torch.compile the backbone (faster, slow start-up)")
     ap.add_argument("--cuda-graphs", action="store_true", help="per-bucket CUDA graphs for /embed/audio (fastest)")
+    ap.add_argument("--compile-text", action="store_true",
+                    help="fixed-shape torch.compile for /embed/texts (~4x faster enrollment, ~2 min more start-up)")
     a = ap.parse_args(argv)
     if a.compile and a.cuda_graphs:
         ap.error("--compile and --cuda-graphs are exclusive")
+    if a.compile and a.compile_text:
+        ap.error("--compile already compiles the text path")
     app.state.max_audio_sec, app.state.max_texts = a.max_audio_sec, a.max_texts
-    load(a.model_path, a.adapter_ckpt, a.device, a.compile, a.cuda_graphs)
+    load(a.model_path, a.adapter_ckpt, a.device, a.compile, a.cuda_graphs, a.compile_text)
     uvicorn.run(app, host=a.host, port=a.port)
 
 

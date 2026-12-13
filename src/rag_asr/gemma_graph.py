@@ -28,12 +28,17 @@ DEFAULT_BUCKETS_S = (2, 4, 6, 8, 10, 15, 20, 30)
 MAX_SAMPLES = 480_000  # processor truncation (30 s)
 
 
+def _never(*args, **kw):
+    return False
+
+
 @contextmanager
 def _no_mask_skip():
     import transformers.masking_utils as mu
 
     orig = mu._ignore_bidirectional_mask_sdpa
-    mu._ignore_bidirectional_mask_sdpa = lambda *args, **kw: False
+    # One function object: torch.compile guards on its identity (a fresh lambda per call would recompile).
+    mu._ignore_bidirectional_mask_sdpa = _never
     try:
         yield
     finally:
