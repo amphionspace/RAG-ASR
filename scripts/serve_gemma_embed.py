@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Stateless EmbeddingGemma 2 hotword-recall embedder (HTTP).
+
+The caller (audiollm-go) owns hotword pools, their caches and top-K; this service only turns audio and hotword
+texts into L2-normalised vectors in the same space, so recall is a dot product on the caller's side.
+
+    GET  /health        -> {"status": "ok", "dim": 768, "model_fingerprint": ..., ...}
+    POST /embed/audio   {"pcm_s16le_base64": str, "sample_rate": 16000}
+                        -> {"dim": 768, "embedding_f32_base64": str}            (one vector, float32 LE)
+    POST /embed/texts   {"texts": [str, ...]}
+                        -> {"dim": 768, "count": N, "embeddings_f32_base64": str}  (N x dim, row-major, float32 LE)
+
+usage: python scripts/serve_gemma_embed.py --adapter-ckpt CK [--model-path DIR] [--port 8120]
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import threading
+from typing import Any, Optional
+
+import numpy as np
+from fastapi import Body, FastAPI, HTTPException
+
+SAMPLE_RATE = 16000
+MIN_AUDIO_SAMPLES = 1600  # 0.1 s
+
+app = FastAPI(title="RAG-ASR Gemma embedder")
+_embedder: Any = None
+_lock = threading.Lock()  # one GPU; requests run one at a time
+_info: dict[str, Any] = {}
+
+
+def _b64(arr: np.ndarray) -> str:
+    return base64.b64encode(np.ascontiguousarray(arr, dtype="<f4").tobytes()).decode("ascii")
+
+
+def _require_embedder():
+    if _embedder is None:
+        raise HTTPException(status_code=503, detail="embedder is not ready")
+    return _embedder
+
+
+def _decode_pcm(payload: dict) -> np.ndarray:
+    if payload.get("sample_rate", SAMPLE_RATE) != SAMPLE_RATE:
+        raise HTTPException(status_code=400, detail=f"sample_rate must be {SAMPLE_RATE}")
+    raw = payload.get("pcm_s16le_base64")
+    if not isinstance(raw, str) or not raw:
+        raise HTTPException(status_code=400, detail="pcm_s16le_base64 is required")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="pcm_s16le_base64 is not valid base64")
+    if len(data) % 2:
+        raise HTTPException(status_code=400, detail="PCM byte length must be even (int16)")
+    samples = len(data) // 2
+    if samples < MIN_AUDIO_SAMPLES:
+        raise HTTPException(status_code=400, detail=f"audio shorter than {MIN_AUDIO_SAMPLES} samples")
+    if samples > app.state.max_audio_sec * SAMPLE_RATE:
+        raise HTTPException(status_code=400, detail=f"audio longer than {app.state.max_audio_sec} s")
+    return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _texts(payload: dict) -> list[str]:
+    texts = payload.get("texts")
+    if not isinstance(texts, list) or not texts:
+        raise HTTPException(status_code=400, detail="texts must be a non-empty list")
+    if len(texts) > app.state.max_texts:
+        raise HTTPException(status_code=400, detail=f"at most {app.state.max_texts} texts per request")
+    if not all(isinstance(t, str) and t.strip() for t in texts):
+        raise HTTPException(status_code=400, detail="every text must be a non-empty string")
+    return texts
+
+
+@app.get("/health")
+def health():
+    _require_embedder()
+    return {"status": "ok", **_info}
+
+
+@app.post("/embed/audio")
+def embed_audio(payload: dict = Body(...)):
+    emb = _require_embedder()
+    wav = _decode_pcm(payload)
+    with _lock:
+        vec = emb.encode_audios([wav])[0].float().cpu().numpy()
+    return {"dim": int(vec.shape[0]), "embedding_f32_base64": _b64(vec)}
+
+
+@app.post("/embed/texts")
+def embed_texts(payload: dict = Body(...)):
+    emb = _require_embedder()
+    texts = _texts(payload)
+    with _lock:
+        mat = emb.encode_texts(texts, batch_size=app.state.max_texts).float().numpy()
+    return {"dim": int(mat.shape[1]), "count": int(mat.shape[0]), "embeddings_f32_base64": _b64(mat)}
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = False) -> None:
+    global _embedder
+    import torch
+    from rag_asr.gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
+
+    emb = GemmaEmbedder(model_path, device=device, adapter_ckpt=adapter_ckpt)
+    if compile_model:
+        # Fuses kernels: per-request time is launch-bound (~4,600 kernels). 12-08 A800: 3/10/30 s audio
+        # 124/108/121 -> 36/59/62 ms, cosine to eager >= 0.999; compiling takes ~4-5 min at start-up.
+        emb.model = torch.compile(emb.model, dynamic=True)
+        emb.audio_tower.backbone = emb.text_tower.backbone = emb.model
+    for sec in (1, 5, 30):  # warm-up (and compile) across lengths
+        emb.encode_audios([np.zeros(sec * SAMPLE_RATE, dtype=np.float32)])
+    emb.encode_texts(["warm-up"])
+    adapter_sha = _sha256(adapter_ckpt)
+    _info.update(dim=emb.dim, model_path=model_path, adapter_sha256=adapter_sha, text_prompt=DEFAULT_TEXT_PROMPT,
+                 # Text vectors cached by the caller are valid only for this exact model + adapter.
+                 model_fingerprint=f"embeddinggemma-2:{adapter_sha[:16]}:{emb.dim}")
+    _embedder = emb
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    import uvicorn
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model-path", default="/workspace/model/embeddinggemma-2")
+    ap.add_argument("--adapter-ckpt", required=True)
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8120)
+    ap.add_argument("--max-audio-sec", type=float, default=30.0)
+    ap.add_argument("--max-texts", type=int, default=512)
+    ap.add_argument("--compile", action="store_true", help="torch.compile the backbone (faster, slow start-up)")
+    a = ap.parse_args(argv)
+    app.state.max_audio_sec, app.state.max_texts = a.max_audio_sec, a.max_texts
+    load(a.model_path, a.adapter_ckpt, a.device, a.compile)
+    uvicorn.run(app, host=a.host, port=a.port)
+
+
+if __name__ == "__main__":
+    main()
