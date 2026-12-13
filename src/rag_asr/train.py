@@ -97,29 +97,42 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--train-vocab", default=None, metavar="PATH",
         help=(
-            "Single-language negative-sampling pool (legacy).  "
-            "Use --train-vocab-en / --train-vocab-zh for bilingual training."
+            "Single negative-sampling pool shared by all utterances (legacy).  "
+            "Use --train-vocab-lang for per-language pools."
+        ),
+    )
+    p.add_argument(
+        "--train-vocab-lang", nargs="+", default=None, metavar="LANG=PATH",
+        help=(
+            "Per-language negative-sampling pools, e.g. ar=vocab_ar.txt es=vocab_es.txt. "
+            "Each utterance draws negatives from its own language (supervision "
+            "language, see dataset.infer_retrieval_lang); every training language "
+            "needs a pool."
         ),
     )
     p.add_argument(
         "--train-vocab-en", default=None, metavar="PATH",
-        help="English negative-sampling pool (used for English utterances).",
+        help="Same as --train-vocab-lang en=PATH.",
     )
     p.add_argument(
         "--train-vocab-zh", default=None, metavar="PATH",
-        help="Chinese negative-sampling pool (used for Chinese utterances).",
+        help="Same as --train-vocab-lang zh=PATH.",
     )
     p.add_argument(
         "--val-vocab", default=None, metavar="PATH",
         help="Single retrieval pool for validation (legacy).",
     )
     p.add_argument(
+        "--val-vocab-lang", nargs="+", default=None, metavar="LANG=PATH",
+        help="Per-language retrieval pools for validation Recall@K (default: the train pools).",
+    )
+    p.add_argument(
         "--val-vocab-en", default=None, metavar="PATH",
-        help="English retrieval pool for validation Recall@K.",
+        help="Same as --val-vocab-lang en=PATH.",
     )
     p.add_argument(
         "--val-vocab-zh", default=None, metavar="PATH",
-        help="Chinese retrieval pool for validation Recall@K.",
+        help="Same as --val-vocab-lang zh=PATH.",
     )
     p.add_argument(
         "--max-duration-s", type=float, default=30.0,
@@ -171,6 +184,17 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="N = total candidates per audio (1 positive + N-1 global negatives). "
                         "Each batch samples N-1 words from the training vocab (excluding the "
                         "batch's own hotwords) as shared negatives for all audios in the batch.")
+    p.add_argument("--hard-neg-table", nargs="+", default=None, metavar="LANG=PATH",
+                   help="Confusable-word tables for hard negatives, one per language (TSV: word, then its "
+                        "neighbours, tab-separated; built by exp/retrieval/hardneg/build_table.py). "
+                        "Use LANG=all with a single shared vocab.")
+    p.add_argument("--hard-neg-per-pos", type=int, default=0,
+                   help="Hard negatives taken per positive hotword from --hard-neg-table (0 = off, "
+                        "all negatives random). They count towards --num-negatives.")
+    p.add_argument("--lang-batches", action="store_true",
+                   help="Give every batch a single language (dataset.LanguageBatchSampler). With "
+                        "per-language vocabs each language in a batch costs one more negative-pool "
+                        "encoding per step; this keeps it at one.")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--grad-clip", type=float, default=1.0)
@@ -266,41 +290,97 @@ def _sample_negative_indices(
     vocab_data: dict,
     exclude_words: set[str],
     num_negatives: int,
+    hard_per_pos: int = 0,
 ) -> list[int]:
-    """Sample up to ``num_negatives`` indices, excluding ``exclude_words``."""
+    """Sample up to ``num_negatives`` indices, excluding ``exclude_words``.
+
+    With ``hard_per_pos`` > 0 and a ``vocab_data["hard"]`` table, each excluded (positive) word first
+    contributes up to ``hard_per_pos`` of its confusable neighbours; the rest are drawn at random.
+    """
     vocab_index = vocab_data["index"]
     exclude_idxs = {vocab_index[w] for w in exclude_words if w in vocab_index}
-    cand = [i for i in range(len(vocab_data["vocab"])) if i not in exclude_idxs]
-    n_neg = min(num_negatives, len(cand))
+    hard: list[int] = []
+    table = vocab_data.get("hard")
+    if hard_per_pos > 0 and table:
+        seen = set(exclude_idxs)
+        for w in exclude_words:
+            nbs = [j for j in table.get(w, ()) if j not in seen]
+            for j in random.sample(nbs, min(hard_per_pos, len(nbs))):
+                seen.add(j)
+                hard.append(j)
+        hard = hard[:num_negatives]
+    taken = exclude_idxs | set(hard)
+    cand = [i for i in range(len(vocab_data["vocab"])) if i not in taken]
+    n_neg = min(num_negatives - len(hard), len(cand))
     if n_neg <= 0:
-        return []
-    return random.sample(cand, n_neg)
+        return hard
+    return hard + random.sample(cand, n_neg)
+
+
+def _load_hard_neg_table(path: str, vocab_index: dict[str, int]) -> dict[str, list[int]]:
+    """TSV ``word<TAB>nb1<TAB>nb2…`` → {word: [vocab indices of nbs]}; unknown words are skipped."""
+    table: dict[str, list[int]] = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            word, *nbs = line.rstrip("\n").split("\t")
+            idx = [vocab_index[n] for n in nbs if n in vocab_index and n != word]
+            if idx:
+                table[word] = idx
+    return table
+
+
+def _lang_vocab_paths(pairs: Optional[list[str]], en: Optional[str], zh: Optional[str]) -> dict[str, str]:
+    """``LANG=PATH`` pairs plus the --*-vocab-en / -zh shorthands → {lang: path}."""
+    from rag_asr.dataset import infer_retrieval_lang
+
+    paths: dict[str, str] = {}
+    for pair in pairs or []:
+        lang, sep, path = pair.partition("=")
+        if not sep or not lang or not path:
+            raise ValueError(f"expected LANG=PATH, got {pair!r}")
+        code = infer_retrieval_lang(lang)
+        if code in paths:
+            raise ValueError(f"vocab for language {code!r} given twice")
+        paths[code] = path
+    for code, path in (("en", en), ("zh", zh)):
+        if path:
+            if code in paths:
+                raise ValueError(f"vocab for language {code!r} given twice")
+            paths[code] = path
+    return paths
 
 
 def _load_train_vocab_lists(args, train_cuts) -> dict[str, list[str]]:
+    """{lang: words} for per-language negatives, or {"all": words} for one shared pool."""
     from rag_asr.dataset import build_rare_word_vocab
 
-    if args.train_vocab_en and args.train_vocab_zh:
-        return {
-            "en": _load_vocab_file(Path(args.train_vocab_en)),
-            "zh": _load_vocab_file(Path(args.train_vocab_zh)),
-        }
+    paths = _lang_vocab_paths(args.train_vocab_lang, args.train_vocab_en, args.train_vocab_zh)
+    if paths:
+        return {lang: _load_vocab_file(Path(p)) for lang, p in sorted(paths.items())}
     if args.train_vocab:
         return {"all": _load_vocab_file(Path(args.train_vocab))}
     return {"all": build_rare_word_vocab(train_cuts)}
 
 
 def _load_val_vocab_lists(args, train_vocab_lists: dict[str, list[str]]) -> dict[str, list[str]]:
-    if args.val_vocab_en and args.val_vocab_zh:
-        return {
-            "en": _load_vocab_file(Path(args.val_vocab_en)),
-            "zh": _load_vocab_file(Path(args.val_vocab_zh)),
-        }
+    paths = _lang_vocab_paths(args.val_vocab_lang, args.val_vocab_en, args.val_vocab_zh)
+    if paths:
+        return {lang: _load_vocab_file(Path(p)) for lang, p in sorted(paths.items())}
     if args.val_vocab:
         return {"all": _load_vocab_file(Path(args.val_vocab))}
-    if "en" in train_vocab_lists and "zh" in train_vocab_lists:
-        return {"en": train_vocab_lists["en"], "zh": train_vocab_lists["zh"]}
-    return {"all": train_vocab_lists["all"]}
+    return dict(train_vocab_lists)
+
+
+def _check_vocab_langs(dataset, vocab_lists: dict[str, list[str]], split: str) -> None:
+    """Every language in ``dataset`` needs its own pool (unless one shared pool is used)."""
+    if "all" in vocab_lists:
+        return
+    missing = sorted(set(dataset.lang_counts) - set(vocab_lists))
+    if missing:
+        raise ValueError(
+            f"{split} data has languages {missing} without a vocab "
+            f"(have {sorted(vocab_lists)}); add --{split}-vocab-lang LANG=PATH"
+        )
 
 
 def _load_cutset(sup_paths: list[str], rec_paths: list[str]):
@@ -387,15 +467,15 @@ def evaluate_recall_at_k(
     """Compute Recall@K on a validation split.
 
     ``vocab_or_by_lang`` is either a flat ``list[str]`` (legacy) or a
-    ``dict`` with keys ``en`` / ``zh`` for language-specific retrieval pools.
+    ``dict`` keyed by language code for language-specific retrieval pools.
     """
     audio_tower.eval()
     text_tower.eval()
 
     from rag_asr.dataset import tokenise_words
 
-    bilingual = isinstance(vocab_or_by_lang, dict) and "all" not in vocab_or_by_lang
-    if bilingual:
+    per_lang = isinstance(vocab_or_by_lang, dict) and "all" not in vocab_or_by_lang
+    if per_lang:
         vocab_by_lang = vocab_or_by_lang
         vocab_embs_by_lang = {}
         for lang, vocab in vocab_by_lang.items():
@@ -431,7 +511,7 @@ def evaluate_recall_at_k(
         for i, gt_hotwords in enumerate(hotwords_batch):
             if not gt_hotwords:
                 continue
-            if bilingual:
+            if per_lang:
                 lang = langs_batch[i]
                 vocab = vocab_by_lang[lang]
                 vocab_embs = vocab_embs_by_lang[lang]
@@ -498,6 +578,7 @@ def train(args: argparse.Namespace):
     from lhotse.features import WhisperFbank, WhisperFbankConfig
     from rag_asr.dataset import (
         HotwordsRetrievalDataset,
+        LanguageBatchSampler,
         retrieval_collate_fn_factory,
         tokenise_words,
     )
@@ -507,25 +588,14 @@ def train(args: argparse.Namespace):
 
     train_vocab_lists = _load_train_vocab_lists(args, train_cuts)
     val_vocab_lists = _load_val_vocab_lists(args, train_vocab_lists)
-    bilingual_vocab = "en" in train_vocab_lists and "zh" in train_vocab_lists
-    if bilingual_vocab:
-        logger.info(
-            "Bilingual train vocabs: en=%d words, zh=%d words",
-            len(train_vocab_lists["en"]), len(train_vocab_lists["zh"]),
-        )
-    elif "all" in train_vocab_lists:
-        logger.info("Single train vocab: %d words", len(train_vocab_lists["all"]))
-    if "en" in val_vocab_lists and "zh" in val_vocab_lists:
-        logger.info(
-            "Bilingual val vocabs: en=%d words, zh=%d words",
-            len(val_vocab_lists["en"]), len(val_vocab_lists["zh"]),
-        )
-    elif "all" in val_vocab_lists:
-        logger.info("Single val vocab: %d words", len(val_vocab_lists["all"]))
+    per_lang_vocab = "all" not in train_vocab_lists
+    logger.info("Train vocabs: %s", {k: len(v) for k, v in train_vocab_lists.items()})
+    logger.info("Val vocabs: %s", {k: len(v) for k, v in val_vocab_lists.items()})
 
     train_dataset = HotwordsRetrievalDataset(
         train_cuts, max_duration_s=args.max_duration_s
     )
+    _check_vocab_langs(train_dataset, train_vocab_lists, "train")
     if is_gemma:
         from rag_asr.gemma_embed import gemma_collate_fn_factory, load_gemma
 
@@ -536,18 +606,30 @@ def train(args: argparse.Namespace):
         fbank_extractor = WhisperFbank(WhisperFbankConfig(num_filters=args.num_mel_bins))
         collate_fn = retrieval_collate_fn_factory(fbank_extractor)
 
-    train_sampler = DistributedSampler(
-        train_dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True,
-    )
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=args.batch_size,
-        sampler=train_sampler,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
-        pin_memory=True,
-        drop_last=False,
-    )
+    if args.lang_batches:
+        train_sampler = LanguageBatchSampler(
+            train_dataset.langs, args.batch_size, num_replicas=world_size, rank=rank, seed=args.seed,
+        )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+    else:
+        train_sampler = DistributedSampler(
+            train_dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True,
+        )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=args.batch_size,
+            sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            drop_last=False,
+        )
 
     # Validation
     val_loader = None
@@ -557,6 +639,7 @@ def train(args: argparse.Namespace):
         val_dataset = HotwordsRetrievalDataset(
             val_cuts, max_duration_s=args.max_duration_s
         )
+        _check_vocab_langs(val_dataset, val_vocab_lists, "val")
         val_loader = DataLoader(
             val_dataset,
             batch_size=args.batch_size,
@@ -692,6 +775,19 @@ def train(args: argparse.Namespace):
     #     ~2–3 s/step CPU tokenization bottleneck.
     # ------------------------------------------------------------------
     _PRETOK_MAX_LEN = 20
+    from rag_asr.dataset import infer_retrieval_lang
+
+    hard_paths = {}
+    for pair in args.hard_neg_table or []:
+        lang, sep, path = pair.partition("=")
+        if not sep:
+            raise ValueError(f"--hard-neg-table expects LANG=PATH, got {pair!r}")
+        hard_paths[lang if lang == "all" else infer_retrieval_lang(lang)] = path
+    if args.hard_neg_per_pos > 0 and not hard_paths:
+        raise ValueError("--hard-neg-per-pos needs --hard-neg-table")
+    unknown = sorted(set(hard_paths) - set(train_vocab_lists))
+    if unknown:
+        raise ValueError(f"--hard-neg-table languages {unknown} have no train vocab ({sorted(train_vocab_lists)})")
     train_vocab_data: dict[str, dict] = {}
     for key, words in train_vocab_lists.items():
         if is_main:
@@ -702,6 +798,11 @@ def train(args: argparse.Namespace):
                 "  %s pretok shape=%s",
                 key, list(train_vocab_data[key]["ids_cpu"].shape),
             )
+        if key in hard_paths:
+            train_vocab_data[key]["hard"] = _load_hard_neg_table(hard_paths[key], train_vocab_data[key]["index"])
+            if is_main:
+                logger.info("  %s hard-negative table: %d words with neighbours (%s)",
+                            key, len(train_vocab_data[key]["hard"]), hard_paths[key])
 
     val_vocab_for_eval = val_vocab_lists
 
@@ -779,10 +880,10 @@ def train(args: argparse.Namespace):
             valid_batch_idx_t = torch.tensor(valid_batch_idx, dtype=torch.long, device=device)
 
             def _compute_loss_a2t(a_embs_unique, p_embs, logit_scale):
-                if bilingual_vocab:
+                if per_lang_vocab:
                     loss_sum = 0.0
                     count = 0
-                    for lang in ("en", "zh"):
+                    for lang in train_vocab_data:
                         pair_idx = [k for k, lg in enumerate(pair_langs) if lg == lang]
                         if not pair_idx:
                             continue
@@ -794,7 +895,7 @@ def train(args: argparse.Namespace):
                             for w in hws
                         }
                         sampled = _sample_negative_indices(
-                            vd, exclude, args.num_negatives - 1,
+                            vd, exclude, args.num_negatives - 1, args.hard_neg_per_pos,
                         )
                         if not sampled:
                             continue
@@ -821,7 +922,7 @@ def train(args: argparse.Namespace):
                 vd = train_vocab_data["all"]
                 exclude = {w for hws in hotwords_batch for w in hws}
                 sampled = _sample_negative_indices(
-                    vd, exclude, args.num_negatives - 1,
+                    vd, exclude, args.num_negatives - 1, args.hard_neg_per_pos,
                 )
                 if not sampled:
                     return p_embs.new_zeros(())
