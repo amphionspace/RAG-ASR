@@ -10,7 +10,10 @@ texts into L2-normalised vectors in the same space, so recall is a dot product o
     POST /embed/texts   {"texts": [str, ...]}
                         -> {"dim": 768, "count": N, "embeddings_f32_base64": str}  (N x dim, row-major, float32 LE)
 
-usage: python scripts/serve_gemma_embed.py --adapter-ckpt CK [--model-path DIR] [--port 8120]
+usage: python scripts/serve_gemma_embed.py --adapter-ckpt CK [--model-path DIR] [--port 8120] [--cuda-graphs]
+
+--cuda-graphs (recommended): /embed/audio runs as one CUDA graph per length bucket (rag_asr.gemma_graph);
+p50 ~17 ms instead of ~74 ms, captured in seconds at start-up.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ MIN_AUDIO_SAMPLES = 1600  # 0.1 s
 
 app = FastAPI(title="RAG-ASR Gemma embedder")
 _embedder: Any = None
+_graph: Any = None  # GraphAudioEncoder when --cuda-graphs
 _lock = threading.Lock()  # one GPU; requests run one at a time
 _info: dict[str, Any] = {}
 
@@ -86,7 +90,7 @@ def embed_audio(payload: dict = Body(...)):
     emb = _require_embedder()
     wav = _decode_pcm(payload)
     with _lock:
-        vec = emb.encode_audios([wav])[0].float().cpu().numpy()
+        vec = _graph.encode(wav) if _graph is not None else emb.encode_audios([wav])[0].float().cpu().numpy()
     return {"dim": int(vec.shape[0]), "embedding_f32_base64": _b64(vec)}
 
 
@@ -107,8 +111,9 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = False) -> None:
-    global _embedder
+def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = False,
+         cuda_graphs: bool = False) -> None:
+    global _embedder, _graph
     import torch
     from rag_asr.gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
 
@@ -121,10 +126,20 @@ def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = 
     for sec in (1, 5, 30):  # warm-up (and compile) across lengths
         emb.encode_audios([np.zeros(sec * SAMPLE_RATE, dtype=np.float32)])
     emb.encode_texts(["warm-up"])
+    if cuda_graphs:
+        from rag_asr.gemma_graph import GraphAudioEncoder
+
+        _graph = GraphAudioEncoder(emb)
+        rng = np.random.default_rng(0)
+        chk = _graph.check_against_processor([(rng.standard_normal(int(s * SAMPLE_RATE)) * 0.05).astype(np.float32)
+                                              for s in (0.5, 3.3, 9.7, 29.9)])
+        if chk["inputs_match"] != chk["n"] or chk["cos_min"] < 0.999:
+            raise RuntimeError(f"CUDA-graph audio path disagrees with the stock path: {chk}")
     adapter_sha = _sha256(adapter_ckpt)
     _info.update(dim=emb.dim, model_path=model_path, adapter_sha256=adapter_sha, text_prompt=DEFAULT_TEXT_PROMPT,
                  # Text vectors cached by the caller are valid only for this exact model + adapter.
-                 model_fingerprint=f"embeddinggemma-2:{adapter_sha[:16]}:{emb.dim}")
+                 model_fingerprint=f"embeddinggemma-2:{adapter_sha[:16]}:{emb.dim}",
+                 audio_path="cuda_graphs" if cuda_graphs else ("compiled" if compile_model else "eager"))
     _embedder = emb
 
 
@@ -140,9 +155,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--max-audio-sec", type=float, default=30.0)
     ap.add_argument("--max-texts", type=int, default=512)
     ap.add_argument("--compile", action="store_true", help="torch.compile the backbone (faster, slow start-up)")
+    ap.add_argument("--cuda-graphs", action="store_true", help="per-bucket CUDA graphs for /embed/audio (fastest)")
     a = ap.parse_args(argv)
+    if a.compile and a.cuda_graphs:
+        ap.error("--compile and --cuda-graphs are exclusive")
     app.state.max_audio_sec, app.state.max_texts = a.max_audio_sec, a.max_texts
-    load(a.model_path, a.adapter_ckpt, a.device, a.compile)
+    load(a.model_path, a.adapter_ckpt, a.device, a.compile, a.cuda_graphs)
     uvicorn.run(app, host=a.host, port=a.port)
 
 
