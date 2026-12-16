@@ -114,3 +114,30 @@ def test_embed_texts_rejects_bad_input(client, payload):
 def test_not_ready_returns_503(monkeypatch):
     monkeypatch.setattr(svc, "_embedder", None)
     assert TestClient(svc.app).post("/embed/texts", json={"texts": ["a"]}).status_code == 503
+
+
+@pytest.mark.parametrize("path, threshold", [("audio", 0.999), ("text", 0.99)])
+def test_similarity_threshold_is_inclusive(monkeypatch, path, threshold):
+    monkeypatch.setattr("rag_asr.gemma_embed.GemmaEmbedder", Mock(return_value=FakeEmbedder()))
+    monkeypatch.setattr(svc, "_embedder", None)
+    monkeypatch.setattr(svc, "_info", {})
+    monkeypatch.setattr(svc, "_sha256", Mock(return_value="fake"))
+    encoder = Mock()
+    if path == "audio":
+        monkeypatch.setattr(svc, "_graph", None)
+        monkeypatch.setattr("rag_asr.gemma_graph.GraphAudioEncoder", Mock(return_value=encoder))
+        check = encoder.check_against_processor
+    else:
+        monkeypatch.setattr(svc, "_text", None)
+        monkeypatch.setattr("rag_asr.gemma_text_compiled.CompiledTextEncoder", Mock(return_value=encoder))
+        check = encoder.check_against_stock
+
+    flags = {"cuda_graphs": path == "audio", "compile_text": path == "text"}
+    check.return_value = {"n": 3, "inputs_match": 3, "cos_min": np.nextafter(threshold, 0.0)}
+    with pytest.raises(RuntimeError, match=f"{path} path disagrees"):
+        svc.load("model", "adapter", "cpu", **flags)
+    assert svc._embedder is None
+    assert not svc._info
+    check.return_value["cos_min"] = threshold
+    svc.load("model", "adapter", "cpu", **flags)
+    assert svc._embedder is not None

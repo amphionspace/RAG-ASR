@@ -72,4 +72,8 @@ class CompiledTextEncoder:
     def check_against_stock(self, texts: Sequence[str]) -> dict:
         v, ref = self.encode(texts), self.emb.encode_texts(texts, prompt=self.prompt).float()
         cos = (v * ref).sum(-1)
+        invalid = torch.where(~torch.isfinite(cos))[0]
+        if invalid.numel():
+            index = invalid[0].item()
+            raise RuntimeError(f"Non-finite text cosine similarity at sample {index + 1}: {cos[index].item()}")
         return {"n": len(texts), "cos_min": float(cos.min()), "cos_mean": float(cos.mean())}
