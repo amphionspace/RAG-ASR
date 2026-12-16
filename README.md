@@ -74,7 +74,7 @@ python -c 'import fastapi, httpx, torch'
 python -m pytest -q -rs
 ```
 
-先检查依赖，避免 pytest 因缺包跳过整组 Gemma 接口测试。加速路径的单测覆盖请求分发、文本分批和结果顺序，GPU 数值一致性由服务启动时的自检验证。
+先检查依赖，避免 pytest 因缺包跳过整组 Gemma 接口测试。CPU 单测覆盖请求分发、文本分批和结果顺序。服务启用 `--cuda-graphs` 或 `--compile-text` 时，会在启动时抽样对比对应路径与普通路径的输出。单独使用 `--compile` 时只做预热。
 
 ## 新机器部署
 

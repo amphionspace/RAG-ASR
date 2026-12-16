@@ -33,6 +33,16 @@ def test_batch_buckets_discard_padding(encoder, count, batch_sizes):
     encoder.emb.encode_texts.assert_not_called()
 
 
+@pytest.mark.parametrize("length, bucket", [(12, 12), (13, 16), (16, 16), (17, 24), (24, 24), (25, 32), (32, 32)])
+def test_sequence_bucket_boundaries(encoder, length, bucket):
+    encoder.tok.return_value = {"input_ids": [[1] * length]}
+    encoder.encode(["word"])
+    encoder._run.assert_called_once()
+    ids, mask = encoder._run.call_args.args
+    assert ids.shape == (64, bucket)
+    assert mask[0].sum() == length
+
+
 def test_length_sort_and_long_text_fallback_restore_input_order(encoder):
     texts = ["medium", "long", "short", "limit"]
     encoder.tok.return_value = {"input_ids": [[1] * 16, [2] * 33, [3] * 12, [4] * 32]}
