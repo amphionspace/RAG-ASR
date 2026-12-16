@@ -29,7 +29,7 @@ flowchart TD
 
 ```
 RAG-ASR/
-├── configs/               # 服务配置模板（复制为 serve.yaml 后按环境修改）
+├── configs/               # 宿主机和 Compose 各有一份服务配置
 ├── checkpoints/           # 基座 + adapter 权重说明；大权重可用软链接
 ├── docs/                  # 服务与项目组织文档
 ├── examples/              # 可运行示例、冒烟脚本与示例数据（见 examples/README.md）
@@ -63,9 +63,24 @@ pip install -e ".[serve]"   # 可选，本地 HTTP 调试服务
 
 默认配置使用 `examples/hotword_pool.txt` 作为只读种子，运行时可变热词库写到已忽略的 `var/hotwords/default.txt`。部署到真实业务时，按实际路径修改 `configs/serve.yaml` 中的模型目录、运行时词池目录和 Triton 执行环境。
 
+## CPU 单测
+
+在独立的 Python 3.11 环境中运行与 PR 检查相同的命令。测试使用模拟输入，无需权重、GPU 或运行中的服务。
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+python -m pip install -e '.[dev]'
+python -c 'import fastapi, httpx, torch'
+python -m pytest -q -rs
+```
+
+先检查依赖，避免 pytest 因缺包跳过整组 Gemma 接口测试。加速路径的单测覆盖请求分发、文本分批和结果顺序，GPU 数值一致性由服务启动时的自检验证。
+
 ## 新机器部署
 
-新机器上需要先确认三类路径：项目内模型权重、外部数据盘、Triton 运行环境。服务部署只维护一个配置入口：`configs/serve.yaml`。项目内默认模型目录是 `checkpoints/base/amphion_1.7b_merged`，可用软链接指向真实权重；外部训练和评测数据不随仓库分发，需要通过环境变量传入。
+如果调用方自己管理词池和检索，只需要音频与文本向量，请按 [Gemma 向量服务](docs/SCRIPTS.md#gemma-向量服务) 的说明启动。它通过命令行接收模型路径和 adapter 权重。
+
+下文介绍 Triton 推理和 HTTP 管理服务。宿主机默认读取 `configs/serve.yaml`，Compose 默认读取 `configs/serve.compose.yaml`。项目内默认模型目录是 `checkpoints/base/amphion_1.7b_merged`，可用软链接指向真实权重。外部训练和评测数据不随仓库分发，需要通过环境变量传入。
 
 ### Docker Compose
 
