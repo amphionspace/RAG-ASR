@@ -181,9 +181,9 @@ class GraphAudioEncoder:
     def check_against_processor(self, wavs: Sequence[np.ndarray]) -> dict:
         """Inputs equal to the processor's, GPU log-mel error, and embedding cosine to the stock eager path."""
         proc, ok, err, cos = self.emb.processor, 0, 0.0, []
-        for w in wavs:
-            p = proc(audio=[w], sampling_rate=SAMPLE_RATE, return_tensors="pt")
-            x = self.prepare(w, self.bucket_of(len(w)))
+        for sample, wav in enumerate(wavs, start=1):
+            p = proc(audio=[wav], sampling_rate=SAMPLE_RATE, return_tensors="pt")
+            x = self.prepare(wav, self.bucket_of(len(wav)))
             n, fr = p["input_ids"].shape[1], p["input_features"].shape[1]
             ok += bool((x["input_ids"][0, :n] == p["input_ids"][0].numpy()).all()
                        and x["attention_mask"][0, n:].sum() == 0
@@ -191,8 +191,12 @@ class GraphAudioEncoder:
             with torch.no_grad():
                 gm = self._logmel(torch.from_numpy(x["wav"]).to(self.dev),
                                   torch.from_numpy(x["input_features_mask"]).to(self.dev))[0, :fr]
-                ref = self.emb.encode_audios([w])[0].float().cpu().numpy()
+                ref = self.emb.encode_audios([wav])[0].float().cpu().numpy()
             err = max(err, (gm.cpu() - p["input_features"][0]).abs().max().item())
-            v = self.encode(w)
-            cos.append(float(v @ ref / (np.linalg.norm(v) * np.linalg.norm(ref))))
+            vector = self.encode(wav)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                similarity = float(vector @ ref / (np.linalg.norm(vector) * np.linalg.norm(ref)))
+            if not np.isfinite(similarity):
+                raise RuntimeError(f"Non-finite audio cosine similarity at sample {sample}: {similarity}")
+            cos.append(similarity)
         return {"n": len(wavs), "inputs_match": ok, "logmel_max_abs_err": err, "cos_min": min(cos)}
