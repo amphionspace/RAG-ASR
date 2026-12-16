@@ -9,6 +9,7 @@
 | `scripts/start_triton.sh` | 启动 Triton 在线服务；读取 `configs/serve.yaml` 或 `RAG_ASR_CONFIG`，渲染运行时 model repository 到 `var/triton_repo` |
 | `scripts/start_triton_container.sh` | 容器内启动 Triton；读取 `configs/serve.compose.yaml` 或 `RAG_ASR_CONFIG`，不依赖 conda 激活 |
 | `scripts/serve_http.sh` | 启动 HTTP 管理/调试服务；提供热词池查询、增删、清空、重载，enrollment embedding 管理和 `/retrieve` 调试接口 |
+| `scripts/serve_gemma_embed.py` | 启动独立的 Gemma 音频和文本向量服务，调用方管理词池、缓存和 top-K 检索 |
 | `scripts/hotword_status.sh` | 查看当前 Triton 热词服务 live/ready、指定热词池总量、样例热词和关键配置；默认连 `localhost:10001`、热词池为 `default` |
 | `scripts/triton_hotword_client.py` | Triton 热词客户端；使用 `--hotword-pool-id` 指定热词池 ID；生产管理推荐使用 HTTP 管理服务 |
 | `scripts/infer.sh` | 离线批量检索，用于数据集评测或生成 `hw_map` |
@@ -20,9 +21,27 @@
 
 ## 服务配置
 
-在线服务只维护一个配置入口：`configs/serve.yaml`。`scripts/start_triton.sh`、`scripts/serve_http.sh` 和压测脚本默认读取这份配置；如需维护另一套部署配置，可以用 `RAG_ASR_CONFIG` 指向同 schema 的 YAML 文件。
+宿主机上的 `scripts/start_triton.sh`、`scripts/serve_http.sh` 和 Triton 压测脚本默认读取 `configs/serve.yaml`。可以用 `RAG_ASR_CONFIG` 指向相同格式的 YAML 文件。
 
 容器部署使用 `configs/serve.compose.yaml`，路径全部是容器内绝对路径：模型挂到 `/models/rag-asr/base/amphion_1.7b_merged`，热词池、缓存、enrollment 和渲染后的 model repository 写到 `/data/rag-asr`。Compose 默认创建 `rag-asr-data` volume，并用同一个镜像启动 `rag-asr-triton` 与 `rag-asr-http`。
+
+### Gemma 向量服务
+
+`scripts/serve_gemma_embed.py` 直接读取命令行参数，不读取上述 YAML。请在独立环境安装带 `embedding_gemma2` 支持的 Transformers、Pillow 和与 PyTorch 匹配的 torchvision。仓库的 Triton 镜像固定了另一版 Transformers。
+
+在仓库根目录执行以下命令，将示例路径换成本机的 EmbeddingGemma 2 模型目录和配套的检索 adapter 文件。`--adapter-ckpt` 必填，设备默认是 `cuda`。
+
+```bash
+python -m pip install -e '.[serve]' 'transformers>=5.19' Pillow torchvision
+python scripts/serve_gemma_embed.py --help
+python scripts/serve_gemma_embed.py \
+  --model-path /path/to/embeddinggemma-2 \
+  --adapter-ckpt /path/to/best_adapter.pt
+```
+
+服务完成预热后才开始监听。在另一终端运行 `curl -f http://127.0.0.1:8120/health`，确认 `status` 为 `ok`。默认 `audio_path` 和 `text_path` 均为 `eager`。音频接口 `/embed/audio` 接收 16 kHz 单声道 PCM，文本接口 `/embed/texts` 按输入顺序返回向量。
+
+可在启动命令后加 `--cuda-graphs` 加速音频、`--compile-text` 加速文本，或同时使用两项。预热和一致性自检会增加启动时间。两项同时启用时，`/health` 应显示 `audio_path` 为 `cuda_graphs`、`text_path` 为 `compiled`。`--compile` 与这两项均互斥。要恢复普通路径，用相同权重、不带任何加速参数重新启动并核对两个路径字段。
 
 ## 离线脚本环境变量
 

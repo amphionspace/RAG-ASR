@@ -24,7 +24,7 @@ serve = ["fastapi", "uvicorn", "python-multipart", "librosa"]
 triton = ["tritonclient[http]"]
 eval = ["requests", "librosa"]
 all = ["faiss-cpu", "fastapi", "uvicorn", "python-multipart", "tritonclient[http]", "requests", "librosa"]
-dev = ["pytest"]
+dev = ["pytest", "fastapi", "httpx", "requests"]
 
 [project.scripts]
 rag-asr-train = "rag_asr.train:main_entry"

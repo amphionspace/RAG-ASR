@@ -1,6 +1,7 @@
 import base64
 import importlib.util
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -65,6 +66,31 @@ def test_embed_texts_keeps_order(client):
     assert body["count"] == 2
     mat = _decode(body["embeddings_f32_base64"], (2, DIM))
     assert mat[:, 0].tolist() == [1.0, 3.0]
+
+
+def test_embed_audio_uses_graph(client, monkeypatch):
+    graph = Mock()
+    graph.encode.return_value = np.arange(DIM, dtype=np.float32)
+    monkeypatch.setattr(svc, "_graph", graph)
+    response = client.post("/embed/audio", json={"pcm_s16le_base64": _pcm([16384] * 1600)})
+    assert response.status_code == 200
+    graph.encode.assert_called_once()
+    np.testing.assert_array_equal(graph.encode.call_args.args[0], np.full(1600, 0.5))
+    np.testing.assert_array_equal(_decode(response.json()["embedding_f32_base64"], (DIM,)), np.arange(DIM))
+
+
+def test_embed_texts_uses_compiled_encoder(client, monkeypatch):
+    encoder = Mock()
+    expected = torch.arange(2 * DIM, dtype=torch.float32).reshape(2, DIM)
+    encoder.encode.return_value = expected
+    monkeypatch.setattr(svc, "_text", encoder)
+    texts = ["北京大学", "a"]
+    response = client.post("/embed/texts", json={"texts": texts})
+    assert response.status_code == 200
+    encoder.encode.assert_called_once_with(texts)
+    body = response.json()
+    assert (body["count"], body["dim"]) == expected.shape
+    np.testing.assert_array_equal(_decode(body["embeddings_f32_base64"], expected.shape), expected.numpy())
 
 
 @pytest.mark.parametrize("payload", [
