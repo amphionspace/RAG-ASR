@@ -78,12 +78,20 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     # --- Data ---
-    p.add_argument(
-        "--supervisions", nargs="+", required=True, metavar="PATH",
+    inputs = p.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "--supervisions", nargs="+", metavar="PATH",
         help="Lhotse supervision manifest paths (hotword-annotated).",
     )
+    inputs.add_argument(
+        "--utility-labels", nargs="+", metavar="DATASET@VERSION",
+        help="Registered AF-980 training labels, one fixed version per language.",
+    )
+    p.add_argument("--utility-teacher", metavar="MODEL@VERSION", help="Expected teacher for all labels.")
+    p.add_argument("--utility-weight", type=float, help="Positive weight of the auxiliary ranking loss.")
+    p.add_argument("--utility-miss-weight", type=float, help="Multiplier for missed gold words (at least 1).")
     p.add_argument(
-        "--recordings", nargs="+", required=True, metavar="PATH",
+        "--recordings", nargs="+", metavar="PATH",
         help="Lhotse recording manifest paths (matching supervisions).",
     )
     p.add_argument(
@@ -251,6 +259,25 @@ def _build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _check_training_inputs(args):
+    if not args.utility_labels:
+        if not args.recordings or len(args.supervisions) != len(args.recordings):
+            raise ValueError("Expected matching --supervisions and --recordings")
+        if any(value is not None for value in (args.utility_teacher, args.utility_weight, args.utility_miss_weight)):
+            raise ValueError("Utility options require --utility-labels")
+        return
+    if (args.recordings or args.val_recordings or args.val_supervisions or args.hard_neg_table
+            or any(value for name, value in vars(args).items() if name.startswith(("train_vocab", "val_vocab")))):
+        raise ValueError("Utility training uses registered train sources and their vocabularies only")
+    for ref in [*args.utility_labels, args.utility_teacher]:
+        if not ref or ref.count("@") != 1 or not all(part.strip() for part in ref.split("@")):
+            raise ValueError("Expected fixed dataset and teacher references as NAME@VERSION")
+    if args.utility_weight is None or not math.isfinite(args.utility_weight) or args.utility_weight <= 0:
+        raise ValueError("Set a finite --utility-weight greater than 0")
+    if args.utility_miss_weight is None or not math.isfinite(args.utility_miss_weight) or args.utility_miss_weight < 1:
+        raise ValueError("Set a finite --utility-miss-weight of at least 1")
+
 
 def _load_manifest_lazy(path: str):
     """Load a gzip or plain JSONL manifest lazily via lhotse."""
@@ -428,6 +455,8 @@ def _save_adapter(audio_tower, text_tower, embed_dim: int, path: Path):
     }
     if getattr(aw, "finetune", False):
         ckpt.update(aw.backbone_state())
+    elif hasattr(aw, "frozen_audio_state"):
+        ckpt.update(aw.frozen_audio_state)
     torch.save(ckpt, path)
     logger.info("Saved adapter checkpoint → %s", path)
 
@@ -446,6 +475,8 @@ def _load_adapter(audio_tower, text_tower, path: Path):
         from rag_asr.gemma_embed import load_audio_backbone
 
         load_audio_backbone(aw.backbone, ckpt)
+        if not getattr(aw, "finetune", False):
+            aw.frozen_audio_state = {name: ckpt[name] for name in ("audio_encoder", "audio_embed")}
     logger.info("Loaded adapter checkpoint ← %s", path)
 
 
@@ -534,6 +565,7 @@ def evaluate_recall_at_k(
 # ---------------------------------------------------------------------------
 
 def train(args: argparse.Namespace):
+    _check_training_inputs(args)
     # ------------------------------------------------------------------
     # DDP initialisation — torchrun sets LOCAL_RANK / RANK / WORLD_SIZE
     # ------------------------------------------------------------------
@@ -584,17 +616,24 @@ def train(args: argparse.Namespace):
     )
 
     logger.info("Loading training manifests…")
-    train_cuts = _load_cutset(args.supervisions, args.recordings)
+    utility_targets = None
+    if args.utility_labels:
+        from audio_data_contract import load_catalog, load_roots
+        from rag_asr.utility_training import load_labeled_training, ranking_batch_loss
 
-    train_vocab_lists = _load_train_vocab_lists(args, train_cuts)
+        train_dataset, train_vocab_lists, utility_targets = load_labeled_training(
+            load_catalog(os.environ["AUDIO_DATA_CATALOG"]), load_roots(), args.utility_labels,
+            args.utility_teacher, args.max_duration_s,
+        )
+    else:
+        train_cuts = _load_cutset(args.supervisions, args.recordings)
+        train_vocab_lists = _load_train_vocab_lists(args, train_cuts)
+        train_dataset = HotwordsRetrievalDataset(train_cuts, max_duration_s=args.max_duration_s)
     val_vocab_lists = _load_val_vocab_lists(args, train_vocab_lists)
     per_lang_vocab = "all" not in train_vocab_lists
     logger.info("Train vocabs: %s", {k: len(v) for k, v in train_vocab_lists.items()})
     logger.info("Val vocabs: %s", {k: len(v) for k, v in val_vocab_lists.items()})
 
-    train_dataset = HotwordsRetrievalDataset(
-        train_cuts, max_duration_s=args.max_duration_s
-    )
     _check_vocab_langs(train_dataset, train_vocab_lists, "train")
     if is_gemma:
         from rag_asr.gemma_embed import gemma_collate_fn_factory, load_gemma
@@ -630,6 +669,9 @@ def train(args: argparse.Namespace):
             pin_memory=True,
             drop_last=False,
         )
+
+    if utility_targets is not None and not len(train_loader):
+        raise ValueError("Too few labeled examples for the selected batch size and world size")
 
     # Validation
     val_loader = None
@@ -947,6 +989,11 @@ def train(args: argparse.Namespace):
                 sims_t2a = logit_scale * (p_embs @ a_embs_unique.T)
                 loss_t2a = F.cross_entropy(sims_t2a, t2a_labels)
                 total = args.loss_w_a2t * loss_a2t + args.loss_w_t2a * loss_t2a
+                if utility_targets is not None:
+                    total = total + args.utility_weight * ranking_batch_loss(
+                        batch, utility_targets, a_embs_unique, text_tower, tokenizer,
+                        logit_scale, args.utility_miss_weight,
+                    )
                 return total, loss_a2t.detach(), loss_t2a.detach()
 
             optimizer.zero_grad(set_to_none=True)

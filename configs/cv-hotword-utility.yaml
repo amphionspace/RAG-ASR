@@ -1,0 +1,26 @@
+task: asr
+visibility: restricted
+visibility_reason: AF-980 内部调参用，限模型选择和门限调整。
+sampling_rate: 16000
+train:
+  - dataset_id: common_voice_zh
+    version: retrieval-v1-20261221
+    split: train
+    task: asr_hotwords
+  - dataset_id: common_voice_en
+    version: retrieval-v1-20261221
+    split: train
+    task: asr_hotwords
+validation:
+  - dataset_id: common_voice_zh
+    version: retrieval-v1-20261221
+    split: dev
+    task: asr_hotwords
+    label: common_voice_zh_retrieval_dev
+    display: Common Voice 中文热词检索调参
+  - dataset_id: common_voice_en
+    version: retrieval-v1-20261221
+    split: dev
+    task: asr_hotwords
+    label: common_voice_en_retrieval_dev
+    display: Common Voice 英文热词检索调参

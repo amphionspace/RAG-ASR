@@ -1,0 +1,19 @@
+task: asr
+sampling_rate: 16000
+evaluation:
+  - dataset_id: commonvoice_zh_hotwords
+    version: hotwords-v1-20260805
+    split: test
+    task: asr_hotwords
+    label: commonvoice_zh_hotwords
+    display: Common Voice 中文热词检索
+    description: 通过原始质检的全部 10550 句，包含无标注热词的句子。
+    require_clean_pass: true
+  - dataset_id: commonvoice_en_hotwords
+    version: hotwords-v1-20260805
+    split: test
+    task: asr_hotwords
+    label: commonvoice_en_hotwords
+    display: Common Voice 英文热词检索
+    description: 通过原始质检的全部 16294 句，包含无标注热词的句子。
+    require_clean_pass: true
