@@ -2,18 +2,40 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import yaml
 
 from rag_asr import utility_data as data
-from rag_asr.utility_dataset import load_utility_dataset
+from rag_asr.utility_dataset import UtilityDataset, load_utility_dataset
 
 
 @pytest.mark.parametrize("language,purpose", [("zh", "test"), ("en", "evaluation"), ("fr", "train")])
 def test_utility_reader_rejects_unregistered_selections(language, purpose):
     with pytest.raises(ValueError, match="train/model_selection"):
         load_utility_dataset(None, None, language, purpose=purpose)
+
+
+def test_label_inputs_use_source_ids_and_only_train_exposes_reference():
+    supervision = SimpleNamespace(id="original", language="English", text="A reference.", custom={"hotwords": []})
+    cut = SimpleNamespace(
+        id="resampled", supervisions=[supervision], load_audio=lambda: np.zeros((1, 16)), duration=0.001
+    )
+    train = UtilityDataset([cut], language="en", split="train")
+    item = train[0]
+    assert item["source"] == f"common_voice_en@{data.VERSION}:train"
+    assert item["id"] == supervision.id and item["text"] == supervision.text
+    assert item["hotwords"] == [] and item["audio"].shape == (16,)
+    dev = UtilityDataset([cut], language="en", split="dev")[0]
+    assert dev["source"] == f"common_voice_en@{data.VERSION}:dev"
+    assert dev["id"] == supervision.id and "text" not in dev
+    with pytest.raises(ValueError, match="language"):
+        UtilityDataset([cut], language="zh", split="train")
+    supervision.text = " "
+    with pytest.raises(ValueError, match="Missing reference"):
+        train[0]
 
 
 def test_training_config_uses_only_the_isolated_versions():
@@ -42,7 +64,7 @@ def supervision(key, speaker, text, passed=None):
     custom = {"hotwords": []}
     if passed is not None:
         custom["clean"] = {"pass": passed}
-    return dict(id=key, recording_id=key, speaker=speaker, text=text, duration=2, custom=custom)
+    return {"id": key, "recording_id": key, "speaker": speaker, "text": text, "duration": 2, "custom": custom}
 
 
 def recording(key, name=None):

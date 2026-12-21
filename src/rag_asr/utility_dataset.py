@@ -2,7 +2,32 @@
 
 from __future__ import annotations
 
+from .dataset import HotwordsRetrievalDataset
 from .utility_data import VERSION
+
+
+class UtilityDataset(HotwordsRetrievalDataset):
+    """Keep source identities stable across trimming and resampling."""
+
+    def __init__(self, cuts, *, language: str, split: str):
+        if language not in ("zh", "en") or split not in ("train", "dev"):
+            raise ValueError("Expected zh/en and train/dev")
+        super().__init__(cuts, min_hotwords=0, max_duration_s=None)
+        self.source = f"common_voice_{language}@{VERSION}:{split}"
+        self.split = split
+        if set(self.lang_counts) != {language}:
+            raise ValueError(f"Unexpected language for {self.source}")
+
+    def __getitem__(self, idx: int) -> dict:
+        cut, _, _ = self._cuts[idx]
+        supervision, = cut.supervisions
+        item = super().__getitem__(idx)
+        item.update(id=supervision.id, source=self.source)
+        if self.split == "train":
+            if not supervision.text or not supervision.text.strip():
+                raise ValueError(f"Missing reference for {self.source}:{supervision.id}")
+            item["text"] = supervision.text
+        return item
 
 
 def load_utility_dataset(catalog, roots, language: str, *, purpose: str):
@@ -11,9 +36,12 @@ def load_utility_dataset(catalog, roots, language: str, *, purpose: str):
     if language not in ("zh", "en") or purpose not in splits:
         raise ValueError("Expected zh/en and train/model_selection")
 
-    from audio_data_contract import provenance_of, resolve_artifact, verify_artifact_file
+    from audio_data_contract import (
+        provenance_of,
+        resolve_artifact,
+        verify_artifact_file,
+    )
 
-    from .dataset import HotwordsRetrievalDataset
     from .train import _load_cutset
 
     dataset = f"common_voice_{language}"
@@ -33,7 +61,7 @@ def load_utility_dataset(catalog, roots, language: str, *, purpose: str):
         paths[role] = [str(path)]
 
     cuts = _load_cutset(paths["supervisions"], paths["recordings"])
-    result = HotwordsRetrievalDataset(cuts, min_hotwords=0, max_duration_s=None)
+    result = UtilityDataset(cuts, language=language, split=split)
     if len(result) != spec.split(split).statistics["record_count"]:
         raise ValueError(f"Unexpected sample count for {spec.key}/{split}")
     return result

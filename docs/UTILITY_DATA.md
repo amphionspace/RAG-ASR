@@ -23,13 +23,37 @@ dev = load_utility_dataset(catalog, roots, "zh", purpose="model_selection")
 train = load_utility_dataset(catalog, roots, "zh", purpose="train")
 ```
 
+样本的 `source` 包含数据版本和划分，例如 `common_voice_zh@retrieval-v1-20261221:train`。`id` 取自原始 supervision。打标时用 `(source, id)` 关联音频、候选和标签，保留所用识别模型的固定版本。只有 `train` 样本返回打标所需的 `text`。新增标签作为派生训练数据在 `audio-data-contract` 单独登记。
+
 ## 句内排序训练信号
 
-`rag_asr.utility_loss.utility_ranking_loss` 是独立的辅助损失，尚未接入 `rag-asr-train`。需要在上述 `train` 上重新打标，再与原始对比学习目标一起使用。每行对应一条录音，所有张量按同一候选词顺序排列。
+`rag-asr-train` 使用 `--utility-labels` 启用 `rag_asr.utility_loss.utility_ranking_loss`，与原有双向对比学习损失相加。每行对应一条录音，所有张量按同一候选词顺序排列。
 
 - `logits` 是可反向传播的检索分数。`gold` 包括所有正确词，漏检的正确词也要补回候选。`missed` 是无热词初稿漏写的正确词，权重 `miss_weight` 显式传入，取值至少为 1。
 - `measured` 标出老师实际给过 `u_add` 的位置。只把本句内低于已测词效用中位数、标为 `near_sound` 且不属于 `gold` 的词作为负例。填充位的所有掩码均为假。
 - 对同一句的正负词对计算 `softplus(负例分数 − 正例分数)`，乘上正例权重后按词对数取均值。没有词对时梯度为零。无热词句保留给后续整句开关训练。权重、开关和门限只用 `dev` 选择。
+
+## 标签登记与微调
+
+每种语言使用一份独立的 ADC 标签版本。`languages` 只填该语种，`provenance.sources` 包含对应的 `common_voice_{zh,en}@retrieval-v1-20261221`。`train` 划分只允许 `train`，`statistics.record_count` 填标签行数。`artifacts.utility_labels` 指向一份有 SHA-256 的 gzip JSONL 文件，制品的 `metadata.teacher` 记录 `模型名@版本`。更换教师时重新打标并登记新版本。
+
+每行保留训练样本的 `source` 和 `id`，`missed` 列出无提示初稿漏写的正确词，`candidates` 最多 50 个，每个包含 `word`、布尔值 `near_sound` 和数值 `u_add`，未测填 `null`。以下为格式示例。
+
+```json
+{"source":"common_voice_en@retrieval-v1-20261221:train","id":"example","missed":["coast"],"candidates":[{"word":"cost","near_sound":true,"u_add":-1.0},{"word":"other","near_sound":false,"u_add":0.3}]}
+```
+
+训练入口会从已登记的 `train` 取正确词并补回漏检词，拒收来源不符、重复或查不到的 ID。排序阶段只训练已打标、有正确词且满足时长限制的句子。每种语言的负词表取自该语种完整训练划分。无需传入额外的训练清单、词表或验证清单。下面的变量须指向实际登记、模型和实验配置，标签未生成时不能启动。
+
+```bash
+torchrun --standalone --nproc-per-node=1 -m rag_asr.train \
+  --base-model-path "$GEMMA_BASE" --resume "$V3_ADAPTER" \
+  --utility-labels "$ZH_LABEL_REF" "$EN_LABEL_REF" --utility-teacher "$TEACHER_REF" \
+  --utility-weight "$RANK_WEIGHT" --utility-miss-weight "$MISS_WEIGHT" \
+  --lang-batches --output-dir "$OUT"
+```
+
+`--utility-weight` 是辅助损失系数，必须大于 0。`--utility-miss-weight` 至少为 1。冻结音频编码器续训时，保存的 adapter 包含 v3 已训练的音频编码器和投影权重。用 `ae` 单独做模型选择与验收，无验证成绩时不能根据文件名 `best_adapter.pt` 判断优劣。
 
 ## 重建与核验
 
