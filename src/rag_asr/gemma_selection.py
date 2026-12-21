@@ -59,8 +59,6 @@ class GemmaSelector:
 
 def fit_selector(ranked):
     """Estimate reference hotword membership including negatives from empty utterances."""
-    import torch
-
     examples = []
     for item, words, scores in ranked:
         gold = {hotword_dedupe_key(normalize_hotword(word)) for word in item["hotwords"]}
@@ -68,27 +66,29 @@ def fit_selector(ranked):
             raise ValueError("Expected 50 candidates and a background score")
         for word, score in zip(words[:-1], scores[:-1], strict=True):
             examples.append((score, score - scores[-1], hotword_dedupe_key(word) in gold))
-    matrix = torch.tensor(examples, dtype=torch.float64)
-    if not examples or not torch.isfinite(matrix).all() or matrix[:, 2].unique().numel() != 2:
+    matrix = np.asarray(examples, dtype=np.float64)
+    if not examples or not np.isfinite(matrix).all() or np.unique(matrix[:, 2]).size != 2:
         raise ValueError("Need finite training scores with positive and negative candidates")
     features, targets = matrix[:, :2], matrix[:, 2]
-    center = features.mean(dim=0)
-    scale = features.std(dim=0).clamp_min(1e-6)
-    standardized = (features - center) / scale
-    params = torch.zeros(3, dtype=torch.float64, requires_grad=True)
-    optimizer = torch.optim.LBFGS([params], line_search_fn="strong_wolfe")
-
-    def closure():
-        optimizer.zero_grad()
-        logits = params[0] + standardized @ params[1:]
-        loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets, reduction="sum")
-        loss = loss + 0.5 * params[1:].square().sum()
-        loss.backward()
-        return loss
-
-    optimizer.step(closure)
-    weights = params.detach()[1:] / scale
-    return GemmaSelector(float(params.detach()[0] - center @ weights), *weights.tolist())
+    center = features.mean(axis=0)
+    scale = features.std(axis=0, ddof=1).clip(min=1e-6)
+    design = np.column_stack((np.ones(len(targets)), (features - center) / scale))
+    penalty = np.diag([0.0, 1.0, 1.0])
+    params = np.zeros(3)
+    for _ in range(100):
+        logits = design @ params
+        probabilities = np.exp(-np.logaddexp(0, -logits))
+        gradient = design.T @ (probabilities - targets) + penalty @ params
+        curvature = probabilities * (1 - probabilities)
+        hessian = design.T @ (curvature[:, None] * design) + penalty
+        step = np.linalg.solve(hessian, gradient)
+        params -= step / max(1.0, np.max(np.abs(design @ step)) / 5)
+        if np.max(np.abs(step)) < 1e-9:
+            break
+    else:
+        raise ValueError("Selector fitting did not converge")
+    weights = params[1:] / scale
+    return GemmaSelector(float(params[0] - center @ weights), *weights.tolist())
 
 
 def train_language(catalog, roots, embedder, language, destination, samples, seed):
