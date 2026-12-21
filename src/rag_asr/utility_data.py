@@ -61,6 +61,31 @@ def rows(path):
             yield json.loads(line), line
 
 
+def utility_manifests(catalog, roots, language, *, purpose):
+    splits = {"train": "train", "model_selection": "dev"}
+    if language not in ("zh", "en") or purpose not in splits:
+        raise ValueError("Expected zh/en and train/model_selection")
+
+    from audio_data_contract import provenance_of, resolve_artifact, verify_artifact_file
+
+    dataset = f"common_voice_{language}"
+    split = splits[purpose]
+    spec = catalog.get(dataset, VERSION)
+    provenance = provenance_of(catalog, dataset, VERSION, split)
+    if not provenance.declared or set(provenance.allowed_uses) != {purpose}:
+        raise ValueError(f"{spec.key}/{split} is not reserved for {purpose}")
+    paths = {}
+    for role in ("supervisions", "recordings"):
+        name, = spec.split(split).artifacts[role]
+        artifact = spec.artifact(name)
+        if name != f"{split}_{role}" or not artifact.sha256:
+            raise ValueError(f"Invalid {role} for {spec.key}/{split}")
+        path = resolve_artifact(catalog, dataset, VERSION, name, roots)
+        verify_artifact_file(artifact, path)
+        paths[role] = path
+    return spec, split, paths
+
+
 def source_files(catalog, roots, dataset):
     from audio_data_contract import resolve_artifact, verify_artifact_file
 

@@ -990,10 +990,13 @@ def train(args: argparse.Namespace):
                 loss_t2a = F.cross_entropy(sims_t2a, t2a_labels)
                 total = args.loss_w_a2t * loss_a2t + args.loss_w_t2a * loss_t2a
                 if utility_targets is not None:
-                    total = total + args.utility_weight * ranking_batch_loss(
+                    utility_loss = ranking_batch_loss(
                         batch, utility_targets, a_embs_unique, text_tower, tokenizer,
                         logit_scale, args.utility_miss_weight,
                     )
+                    total = total + args.utility_weight * utility_loss
+                    if not torch.isfinite(total):
+                        raise FloatingPointError("Non-finite loss in utility training")
                 return total, loss_a2t.detach(), loss_t2a.detach()
 
             optimizer.zero_grad(set_to_none=True)

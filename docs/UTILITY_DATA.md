@@ -74,6 +74,31 @@ PYTHONPATH=src python -m rag_asr.utility_data \
 
 脚本按原始顺序保留 Lhotse 记录和 `custom.hotwords`，只写清单、源排除名单和 `qc.json`，沿用原音频路径。核对结果时检查四份清单的条数、时长、无热词句数和 SHA-256。初次构建使用 Python 3.14.7，压缩库版本可能影响 gzip 字节。登记时按数据仓库流程发新版本，保留已有产物。
 
+## 小样本训练标签
+
+`common_voice_{zh,en}@utility-pilot-v1-20261221` 只用于检查训练流程。每种语言固定抽取 256 条有热词句和 64 条无热词句，种子为 980。近音候选和等量对照来自对应语种的训练词表，未经过 Gemma v3 前 50 词检索。中文有 390 对、英文有 298 对有效排序词，其中共 100 对涉及初稿漏词。对比学习只使用有热词句，保留空热词记录供后续研究。
+
+复现时需安装本项目 `utility` 可选依赖、`audio-data-contract` 和包含 `hotword-labels` 的 AmphionEval。校验教师交付包，关闭 MTP，使用登记的 `builder` 中的 `tf_chat_template.jinja` 启动本机服务。以下命令在独立的空目录中运行。
+
+```bash
+teacher=AmphionASR-1.7B@ar-r7-confgate-20261205
+registry=(--catalog "$AUDIO_DATA_CATALOG" --roots "$AUDIO_DATA_ROOTS_FILE")
+python -m rag_asr.utility_pilot "${registry[@]}" --output samples
+mkdir drafts
+for lang in zh en; do
+  ae open-audio-llm vllm --task asr --no-hotwords --no-language --port 18091 \
+    --model "${teacher%@*}" --supervisions "samples/$lang/supervisions.jsonl.gz" \
+    --recordings "samples/$lang/recordings.jsonl.gz" --concurrency 32 --output "drafts/$lang.json"
+done
+python -m rag_asr.utility_pilot "${registry[@]}" --output near --mine --drafts drafts --teacher "$teacher"
+for lang in zh en; do
+  ae open-audio-llm hotword-labels "${registry[@]}" --selection "near/$lang" \
+    --teacher "$teacher" --port 18091 --workers 24 --output "$lang.jsonl.gz"
+done
+```
+
+更换候选策略或教师后，重新打标并在数据仓库登记新版本。训练使用已登记版本和 `--utility-teacher`，禁止用验收集生成新标签。
+
 ## 验收边界
 
 用 `ae eval-sets show asr/cv-hotword-retrieval@v1-20261221` 核对[登记选择](../configs/cv-hotword-retrieval.yaml)。只取原始 `test` 中 `custom.clean.pass` 为真的样本，未设条数和时长上限。以排序后、换行拼接且末尾无换行的 ID 集合计算 SHA-256，须与 `utility_data.ACCEPTANCE` 一致。隔离训练数据时使用全部原始测试样本，包括被质检拒绝的 205 句。
