@@ -4,7 +4,7 @@ A single request is launch-bound (~9,400 small kernels: ~19 ms of GPU work, ~63 
 log-mel adds 4-57 ms on a busy host. Here each request is zero-padded to the next bucket length (masks keep padding
 out of the result), so every bucket has static shapes and can be captured once at start-up.
 
-Two things in the stock HF forward block capture because they sync with the CPU, and are replaced for batch-1,
+Two things in the stock HF forward block capture because they sync with the CPU, and are replaced for fixed-shape,
 audio-only inputs:
 - merging audio features into the sequence by boolean indexing -> ``torch.where`` at the fixed placeholder offset;
 - the "can the attention mask be skipped" check -> answered False during capture (padded inputs always have padding).
@@ -152,8 +152,10 @@ class GraphAudioEncoder:
         finally:
             tower.backbone = stock
 
-    def _capture(self, b):
+    def _capture(self, b, width=1):
         x = self.prepare(np.zeros(int(b * SAMPLE_RATE * 0.5), np.float32), b)
+        if width > 1:
+            x = {key: np.repeat(value, width, axis=0) for key, value in x.items()}
         st = {k: torch.from_numpy(v).to(self.dev) for k, v in x.items()}
         pinned = {k: torch.from_numpy(v).pin_memory() for k, v in x.items()}
         with _no_mask_skip(), torch.no_grad():
@@ -167,6 +169,28 @@ class GraphAudioEncoder:
             with torch.cuda.graph(g):
                 out = self._forward(st)
         return g, st, pinned, out
+
+    def capture_short_batch(self, width: int):
+        if 2 not in self.shapes or width not in (4, 8):
+            raise ValueError("short batches need a 2 s bucket and width 4 or 8")
+        with torch.cuda.device(self.dev):
+            graph, buffers, pinned, output = self._capture(2, width)
+
+        def encode(waves: Sequence[np.ndarray]) -> np.ndarray:
+            if not 1 <= len(waves) <= width or any(len(wave) > 2 * SAMPLE_RATE for wave in waves):
+                raise ValueError("invalid short batch")
+            inputs = [self.prepare(wave, 2) for wave in waves]
+            with torch.cuda.device(self.dev):
+                for key, tensor in buffers.items():
+                    rows = pinned[key].numpy()
+                    for index, prepared in enumerate(inputs):
+                        rows[index] = prepared[key][0]
+                    rows[len(inputs):] = rows[0]
+                    tensor.copy_(pinned[key], non_blocking=True)
+                graph.replay()
+                return output[:len(inputs)].float().cpu().numpy()
+
+        return encode
 
     def encode(self, wav: np.ndarray) -> np.ndarray:
         b = self.bucket_of(len(wav))
