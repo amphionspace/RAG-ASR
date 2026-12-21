@@ -108,6 +108,28 @@ python -m rag_asr.utility_pilot "${registry[@]}" --output mined --mine \
 
 更换候选策略或教师后，重新打标并在数据仓库登记新版本。训练使用已登记版本和 `--utility-teacher`，禁止用验收集生成新标签。
 
+## 复现前 50 词试训
+
+2026 年 12 月 21 日的 `common_voice_{zh,en}@utility-top50-v1-20261221` 已在 `audio-data-contract` 登记，详见该仓库 `docs/datasets/cv-hotword-utility-top50.md`。与 `utility-pilot-v1-20261221` 使用同一组 640 条录音，两个版本不要拼接。每种语言保留 64 条无热词句，另外 256 条用于对比学习。
+
+| 语种 | 有配对候选的句子 | 有效排序句 | 有效排序词对 | 涉及初稿漏词的词对 |
+| --- | ---: | ---: | ---: | ---: |
+| 中文 | 71 | 54 | 174 | 5 |
+| 英文 | 53 | 43 | 126 | 27 |
+
+使用上文的 ADC 环境变量、固定的 EmbeddingGemma 2 和 v3 权重，`OUT` 选一个新目录。单卡运行以下命令可复现这轮训练配置。
+
+```bash
+torchrun --standalone --nproc-per-node=1 -m rag_asr.train \
+  --base-model-path "$GEMMA_BASE" --resume "$V3_ADAPTER" \
+  --utility-labels common_voice_zh@utility-top50-v1-20261221 common_voice_en@utility-top50-v1-20261221 \
+  --utility-teacher AmphionASR-1.7B@ar-r7-confgate-20261205 --utility-weight 0.1 --utility-miss-weight 2 \
+  --lang-batches --batch-size 16 --num-negatives 128 --lr 1e-5 --epochs 1 --temperature 0.0164 \
+  --warmup-ratio 0.05 --max-duration-s 15 --num-workers 2 --seed 42 --log-every 1 --output-dir "$OUT"
+```
+
+ACP `pt-y7t91o5v` 完成 32 步，所有权重有限。适配器与池化层的 14 个张量更新，音频编码器和投影的 752 个张量与起点相同。该结果仅验证数据和训练流程。12 月 5 日教师启动时有分词器正则警告，候选与空提示的参考 token 已逐句核对一致。M3 交付后用同一固定版本重做无提示初稿和效用打标，登记后再训练。用 `ae` 在 `dev` 上做同配置基线和换种子对照，冻结选择后再跑验收。
+
 ## 验收边界
 
 用 `ae eval-sets show asr/cv-hotword-retrieval@v1-20261221` 核对[登记选择](../configs/cv-hotword-retrieval.yaml)。只取原始 `test` 中 `custom.clean.pass` 为真的样本，未设条数和时长上限。以排序后、换行拼接且末尾无换行的 ID 集合计算 SHA-256，须与 `utility_data.ACCEPTANCE` 一致。隔离训练数据时使用全部原始测试样本，包括被质检拒绝的 205 句。
