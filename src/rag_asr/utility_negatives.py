@@ -60,17 +60,29 @@ def phonetic_neighbors(gold, vocabulary, pronounce, minimum):
     return neighbors
 
 
-def mine_candidates(samples, vocabulary, language, matches, seed):
+def mine_candidates(samples, vocabulary, language, matches, seed, *, ranked=None):
     def words(sample):
         return [normalize_hotword(word) for word in (sample.get("custom") or {}).get("hotwords", [])]
 
     gold = {word for sample in samples for word in words(sample)}
-    neighbors = phonetic_neighbors(gold, vocabulary, pronunciation(language), 3 if language == "zh" else 4)
+    pool_words = vocabulary if ranked is None else {word for group in ranked.values() for word in group}
+    neighbors = phonetic_neighbors(gold, pool_words, pronunciation(language), 3 if language == "zh" else 4)
     for sample in samples:
         positives = words(sample)
         positive_keys = {hotword_dedupe_key(word) for word in positives}
-        generator = random.Random(f"{seed}/{sample['id']}")
         near = set().union(*(neighbors[word] for word in positives))
+        if ranked is not None:
+            selected, controls = [], []
+            for word in ranked[sample["id"]]:
+                group = selected if word in near else controls
+                if len(group) < 5 and hotword_dedupe_key(word) not in positive_keys and not matches(
+                    word, sample["text"], language
+                ):
+                    group.append(word)
+            size = min(len(selected), len(controls))
+            yield {"id": sample["id"], "near": selected[:size], "controls": controls[:size]}
+            continue
+        generator = random.Random(f"{seed}/{sample['id']}")
         pool = sorted(word for word in near if hotword_dedupe_key(word) not in positive_keys)
         generator.shuffle(pool)
         selected = []

@@ -14,6 +14,65 @@ from .hotwords import hotword_dedupe_key, normalize_hotword
 from .utility_data import VERSION, digest_ids, rows, utility_manifests
 
 
+V3_SHA256 = "9046179363dbd79b2409e81646057869912c560a7817c197dae7fe13c9f8d5bb"
+GEMMA_SHA256 = "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79"
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def training_top50(embedder, dataset, vocabulary, report):
+    import torch
+
+    if not report["source"].endswith(":train") or len(vocabulary) < 50:
+        raise ValueError("Expected a training selection and at least 50 words")
+    embeddings = embedder.encode_texts(vocabulary).to(embedder.device)
+    if embeddings.shape[0] != len(vocabulary) or not torch.isfinite(embeddings).all():
+        raise ValueError("Invalid training vocabulary embeddings")
+    ranked = {}
+    for start in range(0, len(dataset), 16):
+        batch = [dataset[index] for index in range(start, min(start + 16, len(dataset)))]
+        if any(item["source"] != report["source"] for item in batch):
+            raise ValueError("Unexpected training source")
+        audio = embedder.encode_audios([item["audio"] for item in batch])
+        scores = audio @ embeddings.T
+        if not torch.isfinite(scores).all():
+            raise ValueError("Non-finite training retrieval scores")
+        indices = scores.topk(50, dim=1, sorted=True).indices.tolist()
+        for item, positions in zip(batch, indices, strict=True):
+            if item["id"] in ranked:
+                raise ValueError("Duplicate training recording")
+            ranked[item["id"]] = [vocabulary[position] for position in positions]
+    if digest_ids(ranked) != report["ids_sha256"]:
+        raise ValueError("Retrieved IDs differ from training selection")
+    return ranked
+
+
+def retrieve_training_subset(embedder, destination, language, vocabulary, report):
+    from .gemma_embed import DEFAULT_TEXT_PROMPT
+    from .train import _load_cutset
+    from .utility_dataset import UtilityDataset
+
+    cuts = _load_cutset([str(destination / "supervisions.jsonl.gz")], [str(destination / "recordings.jsonl.gz")])
+    dataset = UtilityDataset(cuts, language=language, split="train")
+    ranked = training_top50(embedder, dataset, vocabulary, report)
+    path = destination / "top50.jsonl.gz"
+    with gzip.GzipFile(path, "wb", mtime=0) as stream:
+        for identifier in sorted(ranked):
+            row = {"source": report["source"], "id": identifier, "words": ranked[identifier]}
+            stream.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
+    report["retrieval"] = {
+        "model_sha256": GEMMA_SHA256, "adapter_sha256": V3_SHA256, "prompt": DEFAULT_TEXT_PROMPT, "top_k": 50,
+        "vocab_sha256": file_digest(destination / "vocab.txt"), "top50_sha256": file_digest(path),
+    }
+    return ranked
+
+
 def sample_train(supervisions, *, positive, empty, seed):
     if positive < 1 or empty < 0:
         raise ValueError("Expected positive > 0 and empty >= 0")
@@ -122,13 +181,25 @@ def main():
     parser.add_argument("--drafts", type=Path, help="Directory of unprompted ae outputs (zh.json, en.json)")
     parser.add_argument("--teacher", help="Model@version of the verified teacher package")
     parser.add_argument("--mine", action="store_true", help="Prepare train-only phonetic candidates and controls")
+    parser.add_argument("--gemma-base", type=Path, help="Local EmbeddingGemma 2 model for training retrieval")
+    parser.add_argument("--v3-adapter", type=Path, help="Restrict mining to the frozen v3 top 50 per recording")
     args = parser.parse_args()
+    if bool(args.gemma_base) != bool(args.v3_adapter) or (args.v3_adapter and not args.mine):
+        parser.error("--gemma-base and --v3-adapter require each other and --mine")
     if bool(args.drafts) != bool(args.teacher) or (args.teacher and (
             args.teacher.count("@") != 1 or not all(args.teacher.split("@")))):
         parser.error("--drafts and --teacher MODEL@VERSION must be used together")
     if args.output.exists():
         parser.error("output must be a new directory")
     catalog, roots = load_catalog(args.catalog), load_roots(args.roots)
+    embedder = None
+    if args.v3_adapter:
+        from .gemma_embed import GemmaEmbedder
+
+        if (file_digest(args.v3_adapter) != V3_SHA256
+                or file_digest(args.gemma_base / "model.safetensors") != GEMMA_SHA256):
+            raise ValueError("Unexpected Gemma base or v3 adapter")
+        embedder = GemmaEmbedder(str(args.gemma_base), adapter_ckpt=str(args.v3_adapter))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         stage = Path(temporary) / "pilot"
@@ -158,7 +229,11 @@ def main():
 
                 vocabulary = (destination / "vocab.txt").read_text(encoding="utf-8").splitlines()
                 samples = [row for row, _ in rows(destination / "supervisions.jsonl.gz")]
-                candidates = list(mine_candidates(samples, vocabulary, language, hotword_in_text, args.seed))
+                ranked = None
+                if embedder is not None:
+                    ranked = retrieve_training_subset(embedder, destination, language, vocabulary, report)
+                candidates = list(mine_candidates(samples, vocabulary, language, hotword_in_text, args.seed,
+                                                  ranked=ranked))
                 with gzip.GzipFile(destination / "candidates.jsonl.gz", "wb", mtime=0) as stream:
                     for item in candidates:
                         stream.write((json.dumps(item, ensure_ascii=False) + "\n").encode())

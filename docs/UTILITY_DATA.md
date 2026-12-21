@@ -97,6 +97,15 @@ for lang in zh en; do
 done
 ```
 
+要从 Gemma v3 对每句训练录音实际检索出的前 50 个词中挖掘候选，用下列命令替代上面的 `--mine` 步骤。后续 `ae open-audio-llm hotword-labels` 的 `--selection` 改为 `"mined/$lang"`，输出写入新目录。运行环境同时需要 Gemma、读音词典和 AmphionEval 的文本规范化依赖。
+
+```bash
+python -m rag_asr.utility_pilot "${registry[@]}" --output mined --mine \
+  --drafts drafts --teacher "$teacher" --gemma-base "$GEMMA_BASE" --v3-adapter "$V3_ADAPTER"
+```
+
+入口校验固定的 EmbeddingGemma 2 和 v3 权重。各语种用本语种完整训练词表，按录音检索，`top50.jsonl.gz` 的 `words` 保留原始排名。筛去正确词及参考中已出现的词，按排名各取至多 5 个近音词和等量非近音对照，数量取较短一组。某组为空就保留空候选，不从其他录音或词表补齐。`selection.json` 记录权重、词表与排名文件摘要。登记时保留原始排名，教师标签中只含实际测过的候选。
+
 更换候选策略或教师后，重新打标并在数据仓库登记新版本。训练使用已登记版本和 `--utility-teacher`，禁止用验收集生成新标签。
 
 ## 验收边界
