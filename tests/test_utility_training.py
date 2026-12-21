@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from rag_asr import utility_training as training
+from rag_asr.dual_tower import per_positive_infonce_loss
 from rag_asr.train import (
     _build_parser,
     _check_training_inputs,
@@ -38,6 +39,52 @@ def test_training_inputs_require_a_registered_version_or_paired_manifests():
         parse(*options, "--utility-teacher", "teacher")
     with pytest.raises(ValueError, match="utility-weight"):
         parse(*options, "--utility-weight", "nan")
+
+
+def test_a2t_miss_weight_requires_labels_and_active_contrastive_loss():
+    options = ["--utility-labels", "labels@v1", "--utility-teacher", "teacher@v1",
+               "--utility-weight", "0.1", "--utility-miss-weight", "2"]
+    flag = "--utility-a2t-miss-weight"
+    assert parse(*options).utility_a2t_miss_weight is None
+    assert parse(*options, flag, "1.5").utility_a2t_miss_weight == 1.5
+    with pytest.raises(ValueError, match="utility-labels"):
+        parse("--supervisions", "sup", "--recordings", "rec", flag, "2")
+    for value in ("0.99", "nan", "inf"):
+        with pytest.raises(ValueError, match=flag):
+            parse(*options, flag, value)
+    for extra in (["--loss-w-a2t", "0"], ["--num-negatives", "1"]):
+        with pytest.raises(ValueError, match="loss-w-a2t"):
+            parse(*options, flag, "2", *extra)
+
+
+def test_a2t_misses_follow_batch_positives_even_without_near_sounds():
+    targets = {
+        ("en", "one"): training.align_candidates(["found", "lost"], label()),
+        ("zh", "one"): training.align_candidates(["热词", "配对"], {"candidates": [], "missed": ["热词"]}),
+        ("en", "two"): training.align_candidates(["lost"], {"candidates": [], "missed": []}),
+    }
+    batch = dict(ids=["one", "one", "two"], langs=["en", "zh", "en"],
+                 hotwords=[["LOST", "found"], ["配对", "热词"], ["lost"]])
+    assert training.positive_miss_flags(batch, targets) == [True, False, False, True, False]
+    batch["hotwords"][0] = ["found"]
+    with pytest.raises(ValueError, match="registered gold"):
+        training.positive_miss_flags(batch, targets)
+
+
+def test_a2t_weights_scale_only_the_selected_positive_gradients():
+    audio = torch.eye(2, requires_grad=True)
+    positive = torch.tensor([[0., 1.], [1., 0.]], requires_grad=True)
+    negative = torch.tensor([[1., 0.]])
+    inputs = audio, positive, negative, torch.tensor(1.)
+    baseline = per_positive_infonce_loss(*inputs)
+    torch.testing.assert_close(per_positive_infonce_loss(*inputs, positive_weights=torch.ones(2)), baseline)
+    weights = torch.tensor([2., 1.])
+    weighted = per_positive_infonce_loss(*inputs, positive_weights=weights)
+    gradients = torch.autograd.grad(baseline, (audio, positive))
+    for actual, original in zip(torch.autograd.grad(weighted, (audio, positive)), gradients, strict=True):
+        torch.testing.assert_close(actual, original * weights[:, None])
+    with pytest.raises(ValueError, match="one weight"):
+        per_positive_infonce_loss(*inputs, positive_weights=weights[:, None])
 
 
 def label():

@@ -717,6 +717,8 @@ def per_positive_infonce_loss(
     pos_embs: torch.Tensor,
     neg_embs: torch.Tensor,
     logit_scale: torch.Tensor,
+    *,
+    positive_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """InfoNCE loss with a shared global negative pool.
 
@@ -736,6 +738,7 @@ def per_positive_infonce_loss(
     pos_embs    : ``(B, D)`` L2-normalised positive text embeddings
     neg_embs    : ``(N_neg, D)`` L2-normalised global negative text embeddings
     logit_scale : scalar tensor — exp(log_scale), i.e. 1/τ
+    positive_weights : optional ``(B,)`` multipliers applied before averaging over B
 
     Returns
     -------
@@ -749,6 +752,10 @@ def per_positive_infonce_loss(
     # Concatenate: (B, 1 + N_neg)  label = 0 for all
     logits = logit_scale * torch.cat([pos_sims, neg_sims], dim=1)
     labels = torch.zeros(B, dtype=torch.long, device=audio_embs.device)
+    if positive_weights is not None:
+        if positive_weights.shape != labels.shape:
+            raise ValueError("Expected one weight per audio-to-text positive")
+        return (F.cross_entropy(logits, labels, reduction="none") * positive_weights).mean()
     return F.cross_entropy(logits, labels)
 
 

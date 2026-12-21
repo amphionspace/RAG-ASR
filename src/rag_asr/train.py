@@ -20,10 +20,8 @@ The script:
   2. Builds ``AmphionAudioTower`` and ``AmphionTextTower`` (only adapters
      are trainable).
   3. Builds a global rare-word vocabulary from the training manifests.
-  4. Trains with symmetric InfoNCE loss (CLIP-style, in-batch negatives only):
-       - One random positive hotword is selected per audio.
-       - Both audio→text and text→audio directions use the same B in-batch
-         candidates, keeping both directions equally difficult.
+  4. Trains on every positive hotword using global audio→text negatives,
+     in-batch text→audio negatives and optional utility supervision.
   5. Saves adapter weights to ``output-dir/best_adapter.pt`` (best
      validation loss) and ``output-dir/last_adapter.pt``.
   6. Optionally evaluates recall@K on a validation split.
@@ -89,7 +87,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--utility-teacher", metavar="MODEL@VERSION", help="Expected teacher for all labels.")
     p.add_argument("--utility-weight", type=float, help="Positive weight of the auxiliary ranking loss.")
-    p.add_argument("--utility-miss-weight", type=float, help="Multiplier for missed gold words (at least 1).")
+    p.add_argument("--utility-miss-weight", type=float, help="Ranking multiplier for missed gold words (at least 1).")
+    p.add_argument(
+        "--utility-a2t-miss-weight", type=float,
+        help="Optional audio-to-text multiplier for every missed gold word, including those without ranking pairs.",
+    )
     p.add_argument(
         "--recordings", nargs="+", metavar="PATH",
         help="Lhotse recording manifest paths (matching supervisions).",
@@ -264,7 +266,9 @@ def _check_training_inputs(args):
     if not args.utility_labels:
         if not args.recordings or len(args.supervisions) != len(args.recordings):
             raise ValueError("Expected matching --supervisions and --recordings")
-        if any(value is not None for value in (args.utility_teacher, args.utility_weight, args.utility_miss_weight)):
+        if any(value is not None for value in (
+            args.utility_teacher, args.utility_weight, args.utility_miss_weight, args.utility_a2t_miss_weight,
+        )):
             raise ValueError("Utility options require --utility-labels")
         return
     if (args.recordings or args.val_recordings or args.val_supervisions or args.hard_neg_table
@@ -277,6 +281,11 @@ def _check_training_inputs(args):
         raise ValueError("Set a finite --utility-weight greater than 0")
     if args.utility_miss_weight is None or not math.isfinite(args.utility_miss_weight) or args.utility_miss_weight < 1:
         raise ValueError("Set a finite --utility-miss-weight of at least 1")
+    if args.utility_a2t_miss_weight is not None:
+        if not math.isfinite(args.utility_a2t_miss_weight) or args.utility_a2t_miss_weight < 1:
+            raise ValueError("Set a finite --utility-a2t-miss-weight of at least 1")
+        if not math.isfinite(args.loss_w_a2t) or args.loss_w_a2t <= 0 or args.num_negatives < 2:
+            raise ValueError("Miss weighting needs positive --loss-w-a2t and --num-negatives of at least 2")
 
 
 def _load_manifest_lazy(path: str):
@@ -619,7 +628,7 @@ def train(args: argparse.Namespace):
     utility_targets = None
     if args.utility_labels:
         from audio_data_contract import load_catalog, load_roots
-        from rag_asr.utility_training import load_labeled_training, ranking_batch_loss
+        from rag_asr.utility_training import load_labeled_training, positive_miss_flags, ranking_batch_loss
 
         train_dataset, train_vocab_lists, utility_targets = load_labeled_training(
             load_catalog(os.environ["AUDIO_DATA_CATALOG"]), load_roots(), args.utility_labels,
@@ -891,6 +900,7 @@ def train(args: argparse.Namespace):
 
         epoch_loss = 0.0   # cumulative for epoch-end summary only
         epoch_pairs = 0
+        a2t_counts = {lang: [0, 0] for lang in sorted(train_vocab_data)}
         window_loss = 0.0  # rolling window for step-level logging
         window_a2t  = 0.0
         window_t2a  = 0.0
@@ -917,6 +927,9 @@ def train(args: argparse.Namespace):
             if not valid_batch_idx:
                 continue
 
+            miss_flags = None
+            if args.utility_a2t_miss_weight is not None:
+                miss_flags = positive_miss_flags(batch, utility_targets)
             pos_ids, pos_mask = tokenise_words(all_pos_words, tokenizer, device=device)
             t2a_labels = torch.tensor(valid_batch_idx, dtype=torch.long, device=device)
             valid_batch_idx_t = torch.tensor(valid_batch_idx, dtype=torch.long, device=device)
@@ -940,6 +953,8 @@ def train(args: argparse.Namespace):
                             vd, exclude, args.num_negatives - 1, args.hard_neg_per_pos,
                         )
                         if not sampled:
+                            if miss_flags is not None:
+                                raise ValueError(f"No audio-to-text negatives available for {lang}")
                             continue
                         neg_ids = vd["ids_cpu"][sampled].to(device)
                         neg_mask = vd["mask_cpu"][sampled].to(device)
@@ -952,8 +967,18 @@ def train(args: argparse.Namespace):
                             [valid_batch_idx[k] for k in pair_idx],
                             dtype=torch.long, device=device,
                         )
+                        weights = None
+                        if miss_flags is not None:
+                            missed = [miss_flags[index] for index in pair_idx]
+                            a2t_counts[lang][0] += sum(missed)
+                            a2t_counts[lang][1] += len(missed)
+                            weights = torch.tensor(
+                                [args.utility_a2t_miss_weight if flag else 1.0 for flag in missed],
+                                dtype=torch.float32, device=device,
+                            )
                         sub = per_positive_infonce_loss(
                             a_embs_unique[batch_idx_t], p_embs[idx_t], neg_embs, logit_scale,
+                            positive_weights=weights,
                         )
                         loss_sum = loss_sum + sub * len(pair_idx)
                         count += len(pair_idx)
@@ -1059,6 +1084,13 @@ def train(args: argparse.Namespace):
                 text_tower.train()
 
         epoch_avg_loss = epoch_loss / max(epoch_pairs, 1)
+        if args.utility_a2t_miss_weight is not None:
+            totals = torch.tensor(list(a2t_counts.values()), device=device, dtype=torch.long)
+            dist.all_reduce(totals)
+            if is_main:
+                for language, (misses, positives) in zip(a2t_counts, totals.tolist(), strict=True):
+                    logger.info("Epoch %d A2T %s: %d/%d positives missed, multiplier=%g",
+                                epoch, language, misses, positives, args.utility_a2t_miss_weight)
         if is_main:
             logger.info(
                 "=== Epoch %d finished: avg_loss=%.4f  elapsed=%.1fs ===",
