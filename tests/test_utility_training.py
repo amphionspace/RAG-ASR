@@ -97,13 +97,11 @@ def test_training_join_checks_registration_teacher_and_membership(monkeypatch, t
     monkeypatch.setitem(sys.modules, "audio_data_contract", contract)
     catalog = Mock()
     catalog.get.return_value = spec
-    cuts = []
-    for key, words in [("one", ["found", "lost"]), ("two", ["other"]), ("three", [])]:
-        supervision = SimpleNamespace(id=key, language="en", custom={"hotwords": words})
-        cuts.append(SimpleNamespace(id=key, duration=1., supervisions=[supervision]))
-    source = UtilityDataset(cuts, language="en", split="train")
-    loader = Mock(return_value=source)
-    monkeypatch.setattr(training, "load_utility_dataset", loader)
+    supervision = SimpleNamespace(id="one", language="en", custom={"hotwords": ["found", "lost"]})
+    cut = SimpleNamespace(id="one", duration=1., supervisions=[supervision])
+    source = UtilityDataset([cut], language="en", split="train")
+    loader = Mock(return_value=(source, {"found", "lost", "other"}))
+    monkeypatch.setattr(training, "load_training_subset", loader)
 
     def load(row):
         with gzip.open(path, "wt") as stream:
@@ -111,12 +109,10 @@ def test_training_join_checks_registration_teacher_and_membership(monkeypatch, t
         return training.load_labeled_training(catalog, {}, [spec.key], "teacher@v1", 15.)
 
     dataset, vocab, targets = load(label())
-    loader.assert_called_once_with(catalog, {}, "en", purpose="train")
+    loader.assert_called_once_with(catalog, {}, "en", {"one"})
     contract.verify_artifact_file.assert_called_once_with(artifact, path)
     assert len(dataset) == 1 and vocab == {"en": ["found", "lost", "other"]}
     assert set(targets) == {("en", "one")}
-    with pytest.raises(ValueError, match="outside"):
-        load(dict(label(), id="test-only"))
     with pytest.raises(ValueError, match="source"):
         load(dict(label(), source=f"common_voice_en@{VERSION}:dev"))
     artifact.metadata["teacher"] = "teacher@v2"
@@ -125,6 +121,31 @@ def test_training_join_checks_registration_teacher_and_membership(monkeypatch, t
     provenance.allowed_uses = ["model_selection"]
     with pytest.raises(ValueError, match="provenance"):
         load(label())
+
+
+def test_sparse_training_join_keeps_unselected_vocabulary(monkeypatch, tmp_path):
+    from rag_asr import utility_dataset
+
+    paths = {role: tmp_path / role for role in ("supervisions", "recordings")}
+    split = SimpleNamespace(statistics={"record_count": 2})
+    spec = SimpleNamespace(key="source@v1", split=lambda name: split)
+    manifests = Mock(return_value=(spec, "train", paths))
+    monkeypatch.setattr(utility_dataset, "utility_manifests", manifests)
+    with gzip.open(paths["supervisions"], "wt") as supervision, gzip.open(paths["recordings"], "wt") as recording:
+        for key in ["one", "two"]:
+            segment = dict(id=key, start=0, duration=1, recording_id=key, language="en", text=key,
+                           custom={"hotwords": [key]})
+            audio = dict(id=key, duration=1, num_samples=8000, sampling_rate=8000,
+                         sources=[dict(type="file", channels=[0], source=key + ".wav")])
+            supervision.write(json.dumps(segment) + "\n")
+            recording.write(json.dumps(audio) + "\n")
+    dataset, vocabulary = training.load_training_subset({}, {}, "en", {"one"})
+    manifests.assert_called_once_with({}, {}, "en", purpose="train")
+    assert vocabulary == {"one", "two"}
+    assert len(dataset) == 1 and dataset._cuts[0][0].sampling_rate == 16000
+    assert dataset._cuts[0][0].supervisions[0].id == "one"
+    with pytest.raises(ValueError, match="outside"):
+        training.load_training_subset({}, {}, "en", {"test-only"})
 
 
 def test_frozen_resume_preserves_the_original_audio_encoder(tmp_path):

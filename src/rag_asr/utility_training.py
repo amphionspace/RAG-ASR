@@ -10,7 +10,7 @@ import torch
 from .dataset import HotwordsRetrievalDataset, tokenise_words
 from .hotwords import hotword_dedupe_key, normalize_hotword
 from .utility_data import VERSION, rows
-from .utility_dataset import load_utility_dataset
+from .utility_dataset import load_training_subset
 from .utility_loss import utility_ranking_loss
 
 
@@ -95,14 +95,10 @@ def load_labeled_training(catalog, roots, refs, teacher, max_duration_s):
         language, labels = _read_labels(catalog, roots, ref, teacher)
         if language in vocabularies:
             raise ValueError(f"Duplicate label source for {language}")
-        source = load_utility_dataset(catalog, roots, language, purpose="train")
-        vocabulary = set()
+        source, vocabulary = load_training_subset(catalog, roots, language, frozenset(labels))
         for cut, hotwords, _ in source._cuts:
-            vocabulary.update(hotwords)
             key = cut.supervisions[0].id
-            row = labels.pop(key, None)
-            if row is None:
-                continue
+            row = labels.pop(key)
             aligned = align_candidates(hotwords, row)
             if hotwords and (max_duration_s is None or cut.duration <= max_duration_s):
                 cuts.append(cut if cut.id == key else cut.with_id(key))

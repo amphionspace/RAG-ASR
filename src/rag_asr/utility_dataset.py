@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from .dataset import HotwordsRetrievalDataset
-from .utility_data import VERSION
+from .dataset import HotwordsRetrievalDataset, infer_retrieval_lang
+from .utility_data import VERSION, rows, utility_manifests
 
 
 class UtilityDataset(HotwordsRetrievalDataset):
@@ -32,36 +32,46 @@ class UtilityDataset(HotwordsRetrievalDataset):
 
 def load_utility_dataset(catalog, roots, language: str, *, purpose: str):
     """Load a single language with all no-hotword examples retained."""
-    splits = {"train": "train", "model_selection": "dev"}
-    if language not in ("zh", "en") or purpose not in splits:
-        raise ValueError("Expected zh/en and train/model_selection")
-
-    from audio_data_contract import (
-        provenance_of,
-        resolve_artifact,
-        verify_artifact_file,
-    )
+    spec, split, paths = utility_manifests(catalog, roots, language, purpose=purpose)
 
     from .train import _load_cutset
 
-    dataset = f"common_voice_{language}"
-    split = splits[purpose]
-    spec = catalog.get(dataset, VERSION)
-    provenance = provenance_of(catalog, dataset, VERSION, split)
-    if not provenance.declared or set(provenance.allowed_uses) != {purpose}:
-        raise ValueError(f"{spec.key}/{split} is not reserved for {purpose}")
-    paths = {}
-    for role in ("supervisions", "recordings"):
-        name, = spec.split(split).artifacts[role]
-        artifact = spec.artifact(name)
-        if name != f"{split}_{role}" or not artifact.sha256:
-            raise ValueError(f"Invalid {role} for {spec.key}/{split}")
-        path = resolve_artifact(catalog, dataset, VERSION, name, roots)
-        verify_artifact_file(artifact, path)
-        paths[role] = [str(path)]
-
-    cuts = _load_cutset(paths["supervisions"], paths["recordings"])
+    cuts = _load_cutset([str(paths["supervisions"])], [str(paths["recordings"])])
     result = UtilityDataset(cuts, language=language, split=split)
     if len(result) != spec.split(split).statistics["record_count"]:
         raise ValueError(f"Unexpected sample count for {spec.key}/{split}")
     return result
+
+
+def load_training_subset(catalog, roots, language, identifiers):
+    """Build cuts only for labeled IDs while retaining the full train vocabulary."""
+    from lhotse import CutSet, Recording, RecordingSet, SupervisionSegment, SupervisionSet
+
+    spec, split, paths = utility_manifests(catalog, roots, language, purpose="train")
+    expected = spec.split(split).statistics["record_count"]
+    vocabulary = set()
+
+    def select(role, parse):
+        selected = {}
+        count = 0
+        for row, _ in rows(paths[role]):
+            count += 1
+            identifier = row["id"]
+            if role == "supervisions":
+                if row["recording_id"] != identifier or infer_retrieval_lang(row["language"]) != language:
+                    raise ValueError(f"Inconsistent supervision in {spec.key}")
+                words = (row.get("custom") or {}).get("hotwords") or []
+                vocabulary.update(word.strip() for word in words if isinstance(word, str) and word.strip())
+            if identifier in identifiers:
+                if identifier in selected:
+                    raise ValueError(f"Duplicate {role} ID in {spec.key}")
+                selected[identifier] = parse(row)
+        if count != expected or selected.keys() != identifiers:
+            raise ValueError(f"Unexpected {role} count or label IDs outside {spec.key}/{split}")
+        return selected.values()
+
+    supervisions = SupervisionSet.from_segments(select("supervisions", SupervisionSegment.from_dict))
+    recordings = RecordingSet.from_recordings(select("recordings", Recording.from_dict))
+    cuts = CutSet.from_manifests(recordings=recordings, supervisions=supervisions)
+    cuts = cuts.trim_to_supervisions(keep_overlapping=False).resample(16000)
+    return UtilityDataset(cuts, language=language, split=split), vocabulary
