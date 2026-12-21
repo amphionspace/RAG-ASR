@@ -25,7 +25,37 @@ train = load_utility_dataset(catalog, roots, "zh", purpose="train")
 
 样本的 `source` 包含数据版本和划分，例如 `common_voice_zh@retrieval-v1-20261221:train`。`id` 取自原始 supervision。打标时用 `(source, id)` 关联音频、候选和标签，保留所用识别模型的固定版本。只有 `train` 样本返回打标所需的 `text`。新增标签作为派生训练数据在 `audio-data-contract` 单独登记。
 
-## 句内排序训练信号
+## Gemma 动态选词
+
+每句尽量保留能改善识别的热词，减少无关提示。50 是上限，允许返回空列表。给词和不给词时都可能识别错误，单看初稿有无漏词无法衡量提示的作用。当前方案不读取 ASR 初稿、`missed`、教师标签或验收集。更换 ASR 后可直接用原选词器复测。
+
+第一版冻结 Gemma v3，用逻辑回归估计候选出现在标注热词里的概率。两个输入分别是候选的余弦相似度和它相对本句第 51 名的分差。按检索顺序保留超过或达到门限的候选，最多 `top_k` 个，不补齐。分差始终用第 51 名作参照。词表、底座权重、适配器和文本提示必须与训练时一致。服务须在 `/health` 返回 `model_sha256`，当前只支持至少 51 个词的固定词表。
+
+训练直接读取上表的 ADC `train`，按各语种原有的有词和无词比例抽样。无词句的候选全部作为负例。候选来自本语种完整训练词表，按入库规则去重并去除无法通过提示协议的词。生成的 `selector.json` 记录来源、抽样、模型、词表摘要和系数。只保存选词器及词表，训练样本和特征不另存为新标签集。
+
+```bash
+python -m rag_asr.gemma_selection --catalog "$AUDIO_DATA_CATALOG" --roots "$AUDIO_DATA_ROOTS_FILE" \
+  --gemma-base "$GEMMA_BASE" --v3-adapter "$V3_ADAPTER" --samples 640 --seed 980 --output "$OUT"
+```
+
+使用包含 `--gemma-selector` 的 AmphionEval 和当前 RAG-ASR。启动 `scripts/serve_gemma_embed.py`，用 `ae eval-sets show asr/cv-hotword-retrieval-dev@v1-20261221` 核对受限调参集。从同一登记按语种取清单，`LANGUAGE` 为 `zh` 或 `en`。此处 0.05 是试跑值。
+
+```bash
+ae open-audio-llm hotword-retrieve --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS" \
+  --pool "$OUT/$LANGUAGE/pool.txt" --adapter-sha256 "$V3_SHA256" --top-k 50 \
+  --gemma-selector "$OUT/$LANGUAGE/selector.json" --min-probability 0.05 --output dynamic.jsonl
+ae open-audio-llm vllm --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS" \
+  --model "$SERVED_MODEL" --port 18091 --prompt-style qwen3_asr --no-language \
+  --retrieved-hotwords dynamic.jsonl --output dynamic.json
+```
+
+标注命中概率只是第一版的选词依据。整句收益用同一 ASR、同一录音和解码参数实测。去掉 `--gemma-selector` 和 `--min-probability` 生成固定数量对照，或用 `--no-hotwords` 替换 `--retrieved-hotwords` 做无提示对照。先检查 CER/WER、标注热词召回和干扰词误出，再看平均送词数、P95 与空列表比例。调参只用 `dev`。同等识别效果下优先选更短的列表。实际延迟和输入 token 成本需另测。
+
+## 历史实验与复现
+
+下文保留按教师初稿加权的试训方法，供复核已有登记和实验。动态选词不走这条训练流程。
+
+### 句内排序训练信号
 
 `rag-asr-train` 使用 `--utility-labels` 启用 `rag_asr.utility_loss.utility_ranking_loss`，与原有双向对比学习损失相加。每行对应一条录音，所有张量按同一候选词顺序排列。
 
@@ -37,7 +67,7 @@ train = load_utility_dataset(catalog, roots, "zh", purpose="train")
 
 `--utility-miss-weight` 仍只控制句内排序。两个参数同时启用时，有排序词对的漏词在两项损失中各自加权，文本到音频损失保持原样。每轮日志中的 `A2T` 按语种汇总各卡实际使用的漏词次数和正例次数，采样重复时重复计数。
 
-## 标签登记与微调
+### 标签登记与微调
 
 每种语言使用一份独立的 ADC 标签版本。`languages` 只填该语种，`provenance.sources` 包含对应的 `common_voice_{zh,en}@retrieval-v1-20261221`。`train` 划分只允许 `train`，`statistics.record_count` 填标签行数。`artifacts.utility_labels` 指向一份有 SHA-256 的 gzip JSONL 文件，制品的 `metadata.teacher` 记录 `模型名@版本`。更换教师时重新打标并登记新版本。
 
@@ -78,7 +108,7 @@ PYTHONPATH=src python -m rag_asr.utility_data \
 
 脚本按原始顺序保留 Lhotse 记录和 `custom.hotwords`，只写清单、源排除名单和 `qc.json`，沿用原音频路径。核对结果时检查四份清单的条数、时长、无热词句数和 SHA-256。初次构建使用 Python 3.14.7，压缩库版本可能影响 gzip 字节。登记时按数据仓库流程发新版本，保留已有产物。
 
-## 小样本训练标签
+## 历史实验的小样本训练标签
 
 `common_voice_{zh,en}@utility-pilot-v1-20261221` 只用于检查训练流程。每种语言固定抽取 256 条有热词句和 64 条无热词句，种子为 980。近音候选和等量对照来自对应语种的训练词表，未经过 Gemma v3 前 50 词检索。中文有 390 对、英文有 298 对有效排序词，其中共 100 对涉及初稿漏词。对比学习只使用有热词句，保留空热词记录供后续研究。
 
@@ -112,7 +142,7 @@ python -m rag_asr.utility_pilot "${registry[@]}" --output mined --mine \
 
 更换候选策略或教师后，重新打标并在数据仓库登记新版本。训练使用已登记版本和 `--utility-teacher`，禁止用验收集生成新标签。
 
-## 复现前 50 词试训
+### 复现前 50 词试训
 
 2026 年 12 月 21 日的 `common_voice_{zh,en}@utility-top50-v1-20261221` 已在 `audio-data-contract` 登记，详见该仓库 `docs/datasets/cv-hotword-utility-top50.md`。与 `utility-pilot-v1-20261221` 使用同一组 640 条录音，两个版本不要拼接。每种语言保留 64 条无热词句，另外 256 条用于对比学习。
 
@@ -134,7 +164,7 @@ torchrun --standalone --nproc-per-node=1 -m rag_asr.train \
   --warmup-ratio 0.05 --max-duration-s 15 --num-workers 2 --seed 42 --log-every 1 --output-dir "$OUT"
 ```
 
-ACP `pt-y7t91o5v` 完成 32 步，所有权重有限。适配器与池化层的 14 个张量更新，音频编码器和投影的 752 个张量与起点相同。该结果仅验证数据和训练流程。12 月 5 日教师启动时有分词器正则警告，候选与空提示的参考 token 已逐句核对一致。M3 交付后用同一固定版本重做无提示初稿和效用打标，登记后再训练。用 `ae` 在 `dev` 上做同配置基线和换种子对照，冻结选择后再跑验收。
+ACP `pt-y7t91o5v` 完成 32 步，所有权重有限。适配器与池化层的 14 个张量更新，音频编码器和投影的 752 个张量与起点相同。该结果仅验证数据和训练流程。12 月 5 日教师启动时有分词器正则警告，候选与空提示的参考 token 已逐句核对一致。
 
 ## 验收边界
 

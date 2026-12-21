@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib.util
 import queue
 import sys
@@ -53,6 +54,18 @@ def _decode(b64, shape):
 
 def test_health(client):
     assert client.get("/health").json() == {"status": "ok", "dim": DIM, "model_fingerprint": "fake"}
+
+
+def test_service_reports_local_base_weights_separately_from_adapter(monkeypatch, tmp_path):
+    monkeypatch.setattr("rag_asr.gemma_embed.GemmaEmbedder", Mock(return_value=FakeEmbedder()))
+    monkeypatch.setattr(svc, "_embedder", None)
+    monkeypatch.setattr(svc, "_info", {})
+    adapter = tmp_path / "adapter.pt"
+    adapter.write_bytes(b"adapter")
+    (tmp_path / "model.safetensors").write_bytes(b"base")
+    svc.load(str(tmp_path), str(adapter), "cpu")
+    assert svc.health()["model_sha256"] == hashlib.sha256(b"base").hexdigest()
+    assert svc.health()["adapter_sha256"] == hashlib.sha256(b"adapter").hexdigest()
 
 
 def test_embed_audio_returns_one_float32_vector(client):

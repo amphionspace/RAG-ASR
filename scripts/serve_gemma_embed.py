@@ -28,6 +28,7 @@ import hashlib
 import queue
 import threading
 from concurrent.futures import TimeoutError
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
@@ -164,7 +165,10 @@ def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = 
         if chk["cos_min"] < 0.99:  # bf16 noise reaches ~0.992 on 100k words
             raise RuntimeError(f"compiled text path disagrees with the stock path: {chk}")
     adapter_sha = _sha256(adapter_ckpt)
+    weights = Path(model_path) / "model.safetensors"
+    model_sha = _sha256(str(weights)) if weights.is_file() else None
     _info.update(dim=emb.dim, model_path=model_path, adapter_sha256=adapter_sha, text_prompt=DEFAULT_TEXT_PROMPT,
+                 model_sha256=model_sha,
                  # Text vectors cached by the caller are valid only for this exact model + adapter.
                  model_fingerprint=f"embeddinggemma-2:{adapter_sha[:16]}:{emb.dim}",
                  audio_path="cuda_graphs" if cuda_graphs else ("compiled" if compile_model else "eager"),
