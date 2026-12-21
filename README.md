@@ -125,6 +125,8 @@ bash scripts/start_triton.sh
 
 离线推理或训练还需要设置外部数据根目录，例如 `RAG_ASR_DATA_ROOT=/path/to/DATA_ASR` 和 `RAG_ASR_HOTWORD_ROOT=/path/to/hotword`；目录结构不一致时用更细粒度的 `RAG_ASR_*_DIR` 变量覆盖。完整变量说明见 [docs/SCRIPTS.md](docs/SCRIPTS.md)，Triton 执行环境和 Python stub symlink 说明见 [docs/SERVICE.md](docs/SERVICE.md)。
 
+AF-980 的训练、调参和验收使用[固定版本的中英文 Common Voice 数据](docs/UTILITY_DATA.md)。
+
 ## 最少入口
 
 日常使用优先只看这 4 个入口：
