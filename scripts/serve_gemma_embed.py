@@ -7,6 +7,7 @@ texts into L2-normalised vectors in the same space, so recall is a dot product o
     GET  /health        -> {"status": "ok", "dim": 768, "model_fingerprint": ..., ...}
     POST /embed/audio   {"pcm_s16le_base64": str, "sample_rate": 16000}
                         -> {"dim": 768, "embedding_f32_base64": str}            (one vector, float32 LE)
+    POST /embed/short   same contract as /embed/audio, enabled by --cuda-graphs --short-batch [4|8]
     POST /embed/texts   {"texts": [str, ...]}
                         -> {"dim": 768, "count": N, "embeddings_f32_base64": str}  (N x dim, row-major, float32 LE)
 
@@ -24,7 +25,9 @@ import argparse
 import base64
 import binascii
 import hashlib
+import queue
 import threading
+from concurrent.futures import TimeoutError
 from typing import Any, Optional
 
 import numpy as np
@@ -94,6 +97,20 @@ def embed_audio(payload: dict = Body(...)):
     wav = _decode_pcm(payload)
     with _lock:
         vec = _graph.encode(wav) if _graph is not None else emb.encode_audios([wav])[0].float().cpu().numpy()
+    return {"dim": int(vec.shape[0]), "embedding_f32_base64": _b64(vec)}
+
+
+def embed_short(payload: dict = Body(...)):
+    _require_embedder()
+    wav = _decode_pcm(payload)
+    if len(wav) > 2 * SAMPLE_RATE:
+        with _lock:
+            vec = _graph.encode(wav)
+    else:
+        try:
+            vec = app.state.short.submit(wav)
+        except (queue.Full, TimeoutError) as error:
+            raise HTTPException(status_code=503, detail="audio batch unavailable") from error
     return {"dim": int(vec.shape[0]), "embedding_f32_base64": _b64(vec)}
 
 
@@ -168,16 +185,32 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--max-texts", type=int, default=512)
     ap.add_argument("--compile", action="store_true", help="torch.compile the backbone (faster, slow start-up)")
     ap.add_argument("--cuda-graphs", action="store_true", help="per-bucket CUDA graphs for /embed/audio (fastest)")
+    ap.add_argument("--short-batch", type=int, choices=(4, 8), nargs="?", const=8,
+                    help="add /embed/short for concurrent clips up to 2 s with --cuda-graphs (default width 8)")
     ap.add_argument("--compile-text", action="store_true",
                     help="fixed-shape torch.compile for /embed/texts (~4x faster enrollment, ~2 min more start-up)")
     a = ap.parse_args(argv)
+    if a.short_batch and not a.cuda_graphs:
+        ap.error("--short-batch requires --cuda-graphs")
     if a.compile and a.cuda_graphs:
         ap.error("--compile and --cuda-graphs are exclusive")
     if a.compile and a.compile_text:
         ap.error("--compile already compiles the text path")
     app.state.max_audio_sec, app.state.max_texts = a.max_audio_sec, a.max_texts
     load(a.model_path, a.adapter_ckpt, a.device, a.compile, a.cuda_graphs, a.compile_text)
-    uvicorn.run(app, host=a.host, port=a.port)
+    if a.short_batch:
+        from rag_asr.gemma_short_batch import ShortBatch
+
+        candidate = ShortBatch(_graph, _lock, a.short_batch)
+        candidate.start()
+        app.state.short = candidate
+        app.add_api_route("/embed/short", embed_short, methods=["POST"])
+        _info["short_batch"] = {"size": candidate.width, "max_seconds": 2, "wait_ms": 0}
+    try:
+        uvicorn.run(app, host=a.host, port=a.port)
+    finally:
+        if a.short_batch:
+            candidate.close()
 
 
 if __name__ == "__main__":

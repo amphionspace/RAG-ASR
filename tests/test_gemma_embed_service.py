@@ -1,5 +1,10 @@
 import base64
 import importlib.util
+import queue
+import sys
+import threading
+from concurrent.futures import Future, TimeoutError
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -114,6 +119,176 @@ def test_embed_texts_rejects_bad_input(client, payload):
 def test_not_ready_returns_503(monkeypatch):
     monkeypatch.setattr(svc, "_embedder", None)
     assert TestClient(svc.app).post("/embed/texts", json={"texts": ["a"]}).status_code == 503
+
+
+def test_short_route_requires_opt_in(client, monkeypatch):
+    monkeypatch.setitem(sys.modules, "uvicorn", Mock())
+    assert client.post("/embed/short", json={"pcm_s16le_base64": _pcm([0] * 1600)}).status_code == 404
+    with pytest.raises(SystemExit) as result:
+        svc.main(["--adapter-ckpt", "unused", "--short-batch"])
+    assert result.value.code == 2
+
+
+@pytest.mark.parametrize("args, width", [([], 8), (["4"], 4)])
+def test_short_route_lifetime_and_boundaries(monkeypatch, args, width):
+    monkeypatch.setattr(svc, "app", svc.FastAPI())
+    monkeypatch.setattr(svc, "_embedder", FakeEmbedder())
+    monkeypatch.setattr(svc, "load", Mock())
+    graph = Mock()
+    graph.encode.return_value = np.full(DIM, 9, dtype=np.float32)
+    monkeypatch.setattr(svc, "_graph", graph)
+    batch = Mock(width=width)
+    batch.submit.return_value = np.ones(DIM, dtype=np.float32)
+    factory = Mock(return_value=batch)
+    monkeypatch.setattr("rag_asr.gemma_short_batch.ShortBatch", factory)
+    monkeypatch.setattr(svc, "_info", {})
+
+    def verify(app, **kwargs):
+        batch.start.assert_called_once()
+        client = TestClient(app)
+        for length, expected in [(32000, 1), (32001, 9)]:
+            result = client.post("/embed/short", json={"pcm_s16le_base64": _pcm([0] * length)})
+            assert result.status_code == 200
+            assert set(result.json()) == {"dim", "embedding_f32_base64"}
+            assert np.all(_decode(result.json()["embedding_f32_base64"], (DIM,)) == expected)
+        graph.encode.assert_called_once()
+        batch.submit.assert_called_once()
+        assert client.post("/embed/short", json={"pcm_s16le_base64": "!!"}).status_code == 400
+        for failure in [queue.Full, TimeoutError]:
+            batch.submit.side_effect = failure
+            assert client.post("/embed/short", json={"pcm_s16le_base64": _pcm([0] * 1600)}).status_code == 503
+
+    monkeypatch.setitem(sys.modules, "uvicorn", Mock(run=verify))
+    svc.main(["--adapter-ckpt", "unused", "--cuda-graphs", "--short-batch", *args])
+    factory.assert_called_once_with(graph, svc._lock, width)
+    assert svc.health()["short_batch"] == {"size": width, "max_seconds": 2, "wait_ms": 0}
+    batch.close.assert_called_once()
+
+
+def test_short_batch_order_partial_failure_and_recovery():
+    from rag_asr.gemma_short_batch import ShortBatch
+
+    graph = Mock()
+    candidate = ShortBatch(graph, threading.Lock())
+    candidate._encode = Mock(side_effect=[list(range(8)), ValueError("bad batch"), [19]])
+    waiting = [Future() for _ in range(10)]
+    for index, future in enumerate(waiting):
+        candidate.inbox.put_nowait((index, future))
+    candidate.worker.start()
+    try:
+        assert [future.result(2) for future in waiting[:8]] == list(range(8))
+        errors = [future.exception(2) for future in waiting[8:]]
+        assert errors[0] is not errors[1]
+        assert all(isinstance(error, RuntimeError) and str(error) == "short batch failed" for error in errors)
+        assert candidate.submit(np.zeros(1600)) == 19
+        with pytest.raises(ValueError):
+            candidate.submit(np.zeros(32001))
+    finally:
+        candidate.close()
+    assert not candidate.worker.is_alive()
+
+
+def test_short_batch_drains_full_queue_and_rejects_late_requests():
+    from rag_asr.gemma_short_batch import ShortBatch
+
+    graph = Mock()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked(waves):
+        started.set()
+        assert release.wait(2)
+        return waves
+
+    graph.capture_short_batch.return_value = blocked
+    batch = ShortBatch(graph, threading.Lock())
+    current = Future()
+    batch.inbox.put_nowait((0, current))
+    batch.worker.start()
+    assert started.wait(2)
+    pending = [Future() for _ in range(batch.queue_limit)]
+    for index, future in enumerate(pending):
+        batch.inbox.put_nowait((index, future))
+    with pytest.raises(queue.Full):
+        batch.submit(np.zeros(1600))
+    closed = threading.Event()
+    enqueue = batch.inbox.put_nowait
+
+    def observe(item):
+        enqueue(item)
+        if item is None:
+            closed.set()
+
+    batch.inbox.put_nowait = observe
+    closer = threading.Thread(target=batch.close)
+    closer.start()
+    try:
+        assert closed.wait(2)
+        with pytest.raises(queue.Full):
+            batch.submit(np.zeros(1600))
+    finally:
+        release.set()
+        closer.join(3)
+    assert not closer.is_alive() and not batch.worker.is_alive()
+    assert current.result(0) == 0
+    assert [future.result(0) for future in pending] == list(range(batch.queue_limit))
+    with pytest.raises(queue.Full):
+        batch.submit(np.zeros(1600))
+
+
+def test_short_batch_replaces_unused_slots_and_limits_outputs(monkeypatch):
+    from rag_asr.gemma_graph import GraphAudioEncoder
+
+    encoder = GraphAudioEncoder.__new__(GraphAudioEncoder)
+    encoder.dev, encoder.shapes = "cpu", {2: ()}
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    encoder.prepare = lambda wave, bucket: {"wav": wave[None, :]}
+    storage = torch.empty((4, 1))
+    encoder._capture = Mock(return_value=(Mock(), {"wav": storage}, {"wav": torch.empty_like(storage)}, storage))
+    encode = encoder.capture_short_batch(4)
+    full = np.arange(4, dtype=np.float32).reshape(4, 1)
+    np.testing.assert_array_equal(encode(list(full)), full)
+    np.testing.assert_array_equal(encode(list(full[3:1:-1])), [[3], [2]])
+    assert storage[:, 0].tolist() == [3, 2, 3, 3]
+
+
+def test_short_batch_skips_cancelled_rows_and_stops_after_last_batch():
+    from rag_asr.gemma_short_batch import ShortBatch
+
+    graph = Mock()
+    encode = graph.capture_short_batch.return_value
+    encode.return_value = [11, 13]
+    batch = ShortBatch(graph, threading.Lock(), 4)
+    pending = [Future() for _ in range(3)]
+    pending[1].cancel()
+    for index, future in enumerate(pending):
+        batch.inbox.put_nowait((index, future))
+    batch.worker.start()
+    batch.close()
+    encode.assert_called_once_with([0, 2])
+    assert pending[0].result(0) == 11 and pending[2].result(0) == 13
+    assert pending[1].cancelled()
+
+
+@pytest.mark.parametrize("bad", ["nan", "reorder", "missing"])
+def test_short_batch_startup_rejects_invalid_replay(bad):
+    from rag_asr.gemma_short_batch import ShortBatch
+
+    graph = Mock()
+    graph.encode.side_effect = lambda wave: wave[:16]
+
+    def broken(waves):
+        rows = np.stack([wave[:16] for wave in waves])
+        if bad == "nan":
+            rows[-1, 0] = np.nan
+            return rows
+        return rows[::-1] if bad == "reorder" else rows[:-1]
+
+    graph.capture_short_batch.return_value = broken
+    batch = ShortBatch(graph, threading.Lock(), 4)
+    with pytest.raises(RuntimeError, match="short batch"):
+        batch.start()
+    assert not batch.worker.is_alive()
 
 
 @pytest.mark.parametrize("path, threshold", [("audio", 0.999), ("text", 0.99)])
