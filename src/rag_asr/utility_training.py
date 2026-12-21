@@ -113,6 +113,19 @@ def load_labeled_training(catalog, roots, refs, teacher, max_duration_s):
     return dataset, vocabularies, targets
 
 
+def positive_miss_flags(batch, targets):
+    """Follow the flattened audio-to-text positive order, independent of retrieval rank."""
+    flags = []
+    for language, identifier, words in zip(batch["langs"], batch["ids"], batch["hotwords"], strict=True):
+        aligned = targets[language, identifier]
+        gold = {_key(item.word): item.missed for item in aligned if item.gold}
+        keys = [_key(word) for word in words]
+        if set(keys) != gold.keys():
+            raise ValueError("Audio-to-text positives do not match registered gold words")
+        flags.extend(gold[key] for key in keys)
+    return flags
+
+
 def ranking_batch_loss(batch, targets, audio, text_tower, tokenizer, scale, miss_weight):
     aligned = [targets[key] for key in zip(batch["langs"], batch["ids"], strict=True)]
     words = list(dict.fromkeys(candidate.word for group in aligned for candidate in group))
