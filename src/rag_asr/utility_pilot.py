@@ -26,15 +26,15 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def training_top50(embedder, dataset, vocabulary, report):
+def training_candidates(embedder, dataset, vocabulary, report, *, count):
     import torch
 
-    if not report["source"].endswith(":train") or len(vocabulary) < 50:
-        raise ValueError("Expected a training selection and at least 50 words")
+    if not report["source"].endswith(":train") or not 1 <= count <= len(vocabulary):
+        raise ValueError(f"Expected a training selection and at least {count} words")
     embeddings = embedder.encode_texts(vocabulary).to(embedder.device)
     if embeddings.shape[0] != len(vocabulary) or not torch.isfinite(embeddings).all():
         raise ValueError("Invalid training vocabulary embeddings")
-    ranked = {}
+    seen = set()
     for start in range(0, len(dataset), 16):
         batch = [dataset[index] for index in range(start, min(start + 16, len(dataset)))]
         if any(item["source"] != report["source"] for item in batch):
@@ -43,14 +43,19 @@ def training_top50(embedder, dataset, vocabulary, report):
         scores = audio @ embeddings.T
         if not torch.isfinite(scores).all():
             raise ValueError("Non-finite training retrieval scores")
-        indices = scores.topk(50, dim=1, sorted=True).indices.tolist()
-        for item, positions in zip(batch, indices, strict=True):
-            if item["id"] in ranked:
+        values, indices = scores.topk(count, dim=1, sorted=True)
+        for item, positions, similarities in zip(batch, indices.tolist(), values.tolist(), strict=True):
+            if item["id"] in seen:
                 raise ValueError("Duplicate training recording")
-            ranked[item["id"]] = [vocabulary[position] for position in positions]
-    if digest_ids(ranked) != report["ids_sha256"]:
+            seen.add(item["id"])
+            yield item, [vocabulary[position] for position in positions], similarities
+    if digest_ids(seen) != report["ids_sha256"]:
         raise ValueError("Retrieved IDs differ from training selection")
-    return ranked
+
+
+def training_top50(embedder, dataset, vocabulary, report):
+    batches = training_candidates(embedder, dataset, vocabulary, report, count=50)
+    return {item["id"]: words for item, words, _ in batches}
 
 
 def retrieve_training_subset(embedder, destination, language, vocabulary, report):

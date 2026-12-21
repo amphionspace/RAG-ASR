@@ -2,6 +2,8 @@
 
 双塔（audio-text）神经检索，用于 ASR 热词偏置。项目内置 Amphion / Qwen3 ASR 的 HuggingFace backend 代码，不依赖原始源码路径；训练数据、词池和部分权重仍依赖本机或共享盘路径。
 
+Gemma v3 的[动态选词实验](docs/UTILITY_DATA.md#gemma-动态选词)在召回端决定每句送给 ASR 的 0–50 个词。训练直接使用已登记的音频与热词。通过 `ae` 对照实际识别效果和送词量。当前实验没有改变在线服务的默认行为。
+
 ## 热词召回流程
 
 ```mermaid
