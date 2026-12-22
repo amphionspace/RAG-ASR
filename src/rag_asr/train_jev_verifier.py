@@ -16,9 +16,9 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 
 from .gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
 from .gemma_graph import GraphAudioEncoder
-from .gemma_rerank import SPAN_SCHEMA, GemmaReranker, candidate_features, span_widths
+from .gemma_rerank import CANDIDATES, SPAN_SCHEMA, GemmaReranker, candidate_features, span_widths
 from .hotwords import hotword_dedupe_key, normalize_hotword
-from .train_gemma_reranker import disjoint_pool
+from .train_gemma_reranker import disjoint_pool, zlpr_loss
 from .utility_data import VERSION, digest_ids, rows, utility_manifests
 from .utility_pilot import GEMMA_SHA256, V3_SHA256, file_digest, prepare
 
@@ -63,7 +63,9 @@ def teacher_targets(decide, audio, words):
 
 
 @torch.no_grad()
-def verifier_examples(dataset, source, model, embedder, graph, words, top_k):
+def verifier_examples(dataset, source, model, embedder, graph, words, top_k, *, full_shortlist=False):
+    if full_shortlist and len(words) < CANDIDATES:
+        raise ValueError("Full shortlist requires at least 100 fitting words")
     vocabulary = embedder.encode_texts(words).to(embedder.device)
     widths = span_widths(words, embedder.device)
     if len(vocabulary) != len(words) or not torch.isfinite(vocabulary).all():
@@ -79,33 +81,48 @@ def verifier_examples(dataset, source, model, embedder, graph, words, top_k):
         if not mask.any() or not torch.isfinite(logits).all():
             raise ValueError("Invalid training audio or candidate scores")
         order = logits[0].topk(top_k).indices
+        if full_shortlist:
+            remaining = torch.ones_like(logits[0], dtype=torch.bool)
+            remaining[order] = False
+            order = torch.cat((order, remaining.nonzero().flatten()))
         selected = [words[index] for index in indices[0, order].tolist()]
         gold = {hotword_dedupe_key(normalize_hotword(word)) for word in item["hotwords"]}
         features.append(evidence[0, order].float().cpu())
         labels.append([hotword_dedupe_key(word) in gold for word in selected])
-        candidates.append(selected)
+        candidates.append(selected[:top_k])
     return torch.stack(features), torch.tensor(labels, dtype=torch.float32), candidates
 
 
-def fit_verifier(base, features, targets, seed, epochs):
-    if features.shape[:-1] != targets.shape or not torch.isfinite(features).all():
+def fit_verifier(base, features, targets, seed, epochs, *, shortlist_labels=None):
+    if features.ndim != 3 or targets.ndim != 2 or not torch.isfinite(features).all():
         raise ValueError("Invalid verifier features")
-    if not ((targets >= 0) & (targets <= 1)).all() or targets.min() == targets.max():
-        raise ValueError("Expected varied probabilities in [0, 1]")
+    top_k = targets.shape[1]
+    if (not top_k or features[:, :top_k].shape[:-1] != targets.shape
+            or not ((targets >= 0) & (targets <= 1)).all()):
+        raise ValueError("Expected aligned probabilities in [0, 1]")
+    if shortlist_labels is None:
+        if features.shape[:-1] != targets.shape or targets.min() == targets.max():
+            raise ValueError("Expected varied targets for all features")
+    elif (shortlist_labels.shape != features.shape[:-1] or shortlist_labels.shape[1] != CANDIDATES
+          or not ((shortlist_labels == 0) | (shortlist_labels == 1)).all()
+          or not shortlist_labels.any() or shortlist_labels.all()):
+        raise ValueError("Expected full binary shortlists with both positive and negative examples")
     torch.manual_seed(seed)
     model = GemmaReranker(verified=True)
     model.classifier.load_state_dict(base.classifier.state_dict())
     with torch.no_grad():
         model.attention.copy_(base.attention)
-    mean = features.mean(dim=(0, 1))
-    scale = features.std(dim=(0, 1), unbiased=False).clamp_min(0.01)
+    mean = features[:, :top_k].mean(dim=(0, 1))
+    scale = features[:, :top_k].std(dim=(0, 1), unbiased=False).clamp_min(0.01)
     normalized = (features - mean) / scale
     optimizer = torch.optim.AdamW(model.verifier.parameters(), lr=0.008)
     for _ in range(epochs):
         for indices in torch.randperm(len(targets)).split(16):
             optimizer.zero_grad(set_to_none=True)
             logits = model.verifier(normalized[indices]).squeeze(-1)
-            loss = binary_cross_entropy_with_logits(logits, targets[indices])
+            loss = binary_cross_entropy_with_logits(logits[:, :top_k], targets[indices])
+            if shortlist_labels is not None:
+                loss = loss + zlpr_loss(logits, shortlist_labels[indices])
             loss.backward()
             optimizer.step()
     with torch.no_grad():
@@ -168,12 +185,15 @@ def train(args):
         print(f"CUDA graph retrieval check: {graph.validate()}", flush=True)
         features, labels, candidates = verifier_examples(
             selected, record["training"]["source"], base, embedder, graph, words, args.top_k,
+            full_shortlist=args.full_shortlist,
         )
         base.cpu()
         del graph, embedder
         gc.collect()
         torch.cuda.empty_cache()
-        print(f"recordings={len(selected)} candidates={labels.numel()} positives={int(labels.sum())}", flush=True)
+        prefix = labels[:, :args.top_k]
+        print(f"recordings={len(selected)} candidates={labels.numel()} positives={int(labels.sum())} "
+              f"top_k_positives={int(prefix.sum())} multiple={int((labels.sum(dim=1) > 1).sum())}", flush=True)
         decide = load_teacher(args.jev_base, temporary / "jev_base")
         probabilities = []
         for item, shortlist in zip(selected, candidates, strict=True):
@@ -181,16 +201,19 @@ def train(args):
             if len(probabilities) % 32 == 0:
                 print(f"teacher_recordings={len(probabilities)}", flush=True)
         teacher = torch.tensor(probabilities, dtype=labels.dtype)
-        print(f"teacher_accepts={int((teacher >= 0.5).sum())} protected={int(((teacher < 0.5) & labels.bool()).sum())}",
+        print(f"teacher_accepts={int((teacher >= 0.5).sum())} protected={int(((teacher < 0.5) & prefix.bool()).sum())}",
               flush=True)
         stage = temporary / "fitted"
         stage.mkdir()
         for seed in args.seeds:
-            for target, values in (("labels", labels), ("jev", torch.maximum(labels, teacher))):
-                model = fit_verifier(base, features, values, seed, args.epochs)
+            for target, values in (("labels", prefix), ("jev", torch.maximum(prefix, teacher))):
+                model = fit_verifier(base, features, values, seed, args.epochs,
+                                     shortlist_labels=labels if args.full_shortlist else None)
                 metadata = dict(target=target, seed=seed, epochs=args.epochs, top_k=args.top_k, samples=args.samples,
                                 selection_seed=args.selection_seed, ids_sha256=digest_ids(item["id"] for item in selected),
                                 reranker_sha256=hashlib.sha256(data).hexdigest())
+                if args.full_shortlist:
+                    metadata.update(loss="top_k_bce+shortlist_zlpr", shortlist_size=CANDIDATES)
                 if target == "jev":
                     metadata.update(teacher="Qwen-Audio-3.1-Jev", manifest_sha256=JEV_MANIFEST, question=QUESTION,
                                     head="noul", weight_license="cc-by-nc-sa-4.0")
@@ -209,6 +232,8 @@ def main():
     parser.add_argument("--language", choices=("zh", "en"), required=True)
     parser.add_argument("--samples", type=int, default=384)
     parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument("--full-shortlist", action="store_true",
+                        help="Add per-recording ZLPR on all shortlisted training labels, querying Jev only for top-k")
     parser.add_argument("--selection-seed", type=int, default=980)
     parser.add_argument("--seeds", type=int, nargs="+", default=[980, 981])
     parser.add_argument("--epochs", type=int, default=10)

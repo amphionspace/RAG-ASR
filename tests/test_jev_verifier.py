@@ -126,6 +126,53 @@ def test_verifier_training_reuses_the_ranked_evidence_and_only_training_audio():
     graph.encode_tokens.assert_called_once_with(item["audio"])
 
 
+def test_full_shortlist_keeps_teacher_prefix_and_every_candidate_once_even_on_ties():
+    words = [f"word{index}" for index in range(CANDIDATES + 1)]
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.return_value = torch.eye(len(words))
+    graph = Mock()
+    pooled = torch.linspace(0, 1, len(words))[None]
+    graph.encode_tokens.return_value = pooled, torch.ones(1, 5, len(words)), torch.ones(1, 5, dtype=torch.bool)
+    base = GemmaReranker(length_aware=True)
+    with torch.no_grad():
+        base.classifier[-1].weight.zero_()
+    item = dict(audio=object(), source="cv:train", hotwords=[])
+    arguments = ("cv:train", base, embedder, graph, words, 3)
+    prefix, _, questions = training.verifier_examples([item], *arguments)
+    tail_word = next(word for word in words[1:] if word not in questions[0])
+    positives = [words[0], questions[0][1], tail_word]
+    features, labels, candidates = training.verifier_examples(
+        [dict(item, hotwords=positives), item], *arguments, full_shortlist=True,
+    )
+    assert candidates == questions * 2
+    torch.testing.assert_close(features[:, :3], prefix.expand(2, -1, -1))
+    torch.testing.assert_close(features[0], features[1])
+    positions = (features[0, :, 0] * CANDIDATES / 10).round().long().tolist()
+    assert sorted(positions) == list(range(1, len(words)))
+    assert labels[0].tolist() == [float(words[position] in positives) for position in positions]
+    assert labels[0, 3:].sum() == 1
+    assert not labels[1].any()
+    assert graph.encode_tokens.call_count == 3
+
+
+def test_full_shortlist_learns_from_positives_outside_an_empty_teacher_prefix():
+    base = GemmaReranker(length_aware=True)
+    features = torch.zeros(2, CANDIDATES, 19)
+    features[0, -1, 0] = 0.01
+    features[0, -2, 0] = -0.01
+    labels = torch.zeros(2, CANDIDATES)
+    labels[0, -1] = 1
+    targets = labels[:, :3]
+    first = training.fit_verifier(base, features, targets, 980, 2, shortlist_labels=labels)
+    second = training.fit_verifier(base, features, targets, 980, 2, shortlist_labels=labels.roll(-1, dims=1))
+    assert not torch.equal(first.verifier[0].weight, second.verifier[0].weight)
+    for invalid in (labels[:, :-1], labels * 0.5, torch.zeros_like(labels)):
+        with pytest.raises(ValueError, match="binary shortlists"):
+            training.fit_verifier(base, features, targets, 980, 2, shortlist_labels=invalid)
+    with pytest.raises(ValueError, match="all features"):
+        training.fit_verifier(base, features, targets, 980, 2)
+
+
 def test_shared_verification_preserves_base_and_combines_probabilities_stably():
     base = GemmaReranker(length_aware=True)
     scores = torch.randn(3, 4)
@@ -150,7 +197,8 @@ def test_shared_verification_preserves_base_and_combines_probabilities_stably():
     assert (model(*inputs) < -900).all()
 
 
-def test_verifier_export_protects_positives_and_serves_without_teacher(tmp_path, monkeypatch):
+@pytest.mark.parametrize("full_shortlist", [False, True])
+def test_verifier_export_protects_positives_and_serves_without_teacher(tmp_path, monkeypatch, full_shortlist):
     base = GemmaReranker(length_aware=True)
     graph = Mock(keep_tokens=True, buckets=[2, 30])
     embedder = Mock(device="cpu")
@@ -171,8 +219,11 @@ def test_verifier_export_protects_positives_and_serves_without_teacher(tmp_path,
     monkeypatch.setattr(training, "training_selection", Mock(return_value=(items, words)))
     monkeypatch.setattr(training, "GemmaEmbedder", Mock(return_value=embedder))
     monkeypatch.setattr(training, "GraphAudioEncoder", Mock(return_value=graph))
-    features = torch.randn(2, 2, 19)
-    labels = torch.eye(2)
+    count = CANDIDATES if full_shortlist else 2
+    features = torch.randn(2, count, 19)
+    labels = torch.eye(2, count)
+    if full_shortlist:
+        labels[0, -1] = 1
     monkeypatch.setattr(training, "verifier_examples", Mock(return_value=(features, labels, [words[:2], words[2:4]])))
     decide = Mock(return_value={"q1": {"noul": 0.01}, "q2": {"noul": 0.87}})
     monkeypatch.setattr(training, "load_teacher", Mock(return_value=decide))
@@ -181,16 +232,22 @@ def test_verifier_export_protects_positives_and_serves_without_teacher(tmp_path,
     output = tmp_path / "trained"
     training.train(SimpleNamespace(output=output, pool=pool, reranker=reranker, v3_adapter=tmp_path / "adapter",
                                    gemma_base=tmp_path, jev_base=None, samples=2, top_k=2, epochs=2,
-                                   selection_seed=980, seeds=[980, 981]))
+                                   selection_seed=980, seeds=[980, 981], full_shortlist=full_shortlist))
     assert decide.call_count == 2
     assert sorted(path.name for path in output.iterdir()) == ["jev-980.json", "jev-981.json", "labels-980.json",
                                                               "labels-981.json"]
     for index, call in enumerate(fit.call_args_list):
-        expected = labels if index % 2 == 0 else torch.tensor([[1., 0.87], [0.01, 1.]])
+        expected = labels[:, :2] if index % 2 == 0 else torch.tensor([[1., 0.87], [0.01, 1.]])
         torch.testing.assert_close(call.args[2], expected)
+        assert call.kwargs["shortlist_labels"] is (labels if full_shortlist else None)
     data = (output / "jev-980.json").read_bytes()
     assert json.loads(data)["schema"] == VERIFIED_SCHEMA
     assert json.loads(data)["verifier"]["manifest_sha256"] == training.JEV_MANIFEST
+    if full_shortlist:
+        assert json.loads(data)["verifier"]["loss"] == "top_k_bce+shortlist_zlpr"
+        assert json.loads(data)["verifier"]["shortlist_size"] == CANDIDATES
+    else:
+        assert "loss" not in json.loads(data)["verifier"]
     assert "teacher" not in json.loads((output / "labels-980.json").read_bytes())["verifier"]
     embedder.encode_texts.return_value = torch.eye(CANDIDATES)
     graph.encode_tokens.return_value = (
