@@ -91,7 +91,7 @@ class GemmaReranker(nn.Module):
         self.classifier = nn.Sequential(nn.Linear(inputs, 16), nn.SiLU(), nn.Linear(16, 1))
 
     @classmethod
-    def load(cls, data, pool, info):
+    def load(cls, data, pool, info, *, graph=None):
         record = json.loads(data)
         if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA, SPAN_SCHEMA):
             raise ValueError("Unknown reranker schema")
@@ -103,6 +103,11 @@ class GemmaReranker(nn.Module):
             expected[field] = info[field]
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError("Reranker does not match the model or pool")
+        if "fit_audio" in record:
+            if graph is None or not graph.keep_tokens or record["fit_audio"] != {
+                "encoder": "cuda_graph", "buckets_s": graph.buckets,
+            }:
+                raise ValueError("Reranker requires the CUDA graph audio buckets used during fitting")
         model = cls(competitive=record["schema"] == COMPETITIVE_SCHEMA, length_aware=record["schema"] == SPAN_SCHEMA)
         model.load_state_dict({key: torch.tensor(value) for key, value in record["weights"].items()})
         if any(not parameter.isfinite().all() for parameter in model.parameters()):
@@ -153,7 +158,7 @@ class LocalRetriever:
     def __init__(self, embedder, graph, model_data, pool, info):
         self.embedder = embedder
         self.graph = graph
-        self.model = GemmaReranker.load(model_data, pool, info).to(embedder.device)
+        self.model = GemmaReranker.load(model_data, pool, info, graph=graph).to(embedder.device)
         words = pool.decode("utf-8").splitlines()
         if not words or len(set(words)) != len(words) or any(
             not word or not word.isprintable() or word.strip() != word or "," in word for word in words

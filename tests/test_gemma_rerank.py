@@ -135,6 +135,18 @@ def test_artifact_bound_to_model_and_pool():
         GemmaReranker.load(json.dumps(data), POOL, INFO)
 
 
+def test_retriever_checks_fitting_buckets_before_embedding_words():
+    data = json.dumps(dict(artifact(), fit_audio={"encoder": "cuda_graph", "buckets_s": [2., 30.]})).encode()
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.return_value = torch.eye(3)
+    for graph in (None, Mock(keep_tokens=False, buckets=[2., 30.]), Mock(keep_tokens=True, buckets=[4., 30.])):
+        with pytest.raises(ValueError, match="audio buckets"):
+            LocalRetriever(embedder, graph, data, POOL, INFO)
+    embedder.encode_texts.assert_not_called()
+    LocalRetriever(embedder, Mock(keep_tokens=True, buckets=[2., 30.]), data, POOL, INFO)
+    embedder.encode_texts.assert_called_once()
+
+
 def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms():
     def row(identifier, *words):
         return {"id": identifier, "recording_id": identifier, "custom": {"hotwords": words}}, b""
@@ -179,7 +191,7 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     embedder.encode_texts.side_effect = lambda vocabulary: torch.eye(len(vocabulary), CANDIDATES)
     pooled = torch.ones(2, CANDIDATES)
     embedder.encode_audio_tokens.return_value = pooled, pooled[:, None], torch.ones(2, 1, dtype=torch.bool)
-    graph = Mock(buckets=[2., 30.])
+    graph = Mock(keep_tokens=True, buckets=[2., 30.])
     graph.encode_token_batch.return_value = embedder.encode_audio_tokens.return_value
     monkeypatch.setattr(training, "GraphAudioEncoder", Mock(return_value=graph))
     monkeypatch.setattr(training, "GemmaEmbedder", Mock(return_value=embedder))
@@ -207,7 +219,7 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     assert record["fit_pool"]["recordings_with_positive_candidate"] == 1
     fitting = ("\n".join(words) + "\n").encode()
     assert record["fit_pool"]["sha256"] == hashlib.sha256(fitting).hexdigest()
-    loaded = GemmaReranker.load(data, pool, record)
+    loaded = GemmaReranker.load(data, pool, record, graph=graph if serving_buckets else None)
     assert loaded.competitive and loaded.length_aware == length_aware
     assert record["schema"] == (SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA)
     with pytest.raises(ValueError, match="model or pool"):
