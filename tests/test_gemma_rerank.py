@@ -28,6 +28,21 @@ def artifact():
                 pool_size=3, weights={key: value.tolist() for key, value in GemmaReranker().state_dict().items()})
 
 
+def test_zlpr_fits_empty_and_multiple_labels_without_cross_recording_competition():
+    logits = torch.zeros(3, 4, requires_grad=True)
+    targets = torch.tensor([[0, 0, 0, 0], [1, 0, 1, 0], [1, 1, 1, 1]])
+    loss = training.zlpr_loss(logits, targets)
+    torch.testing.assert_close(loss, torch.tensor([5., 9., 5.]).log().mean())
+    loss.backward()
+    assert (logits.grad[targets.bool()] < 0).all()
+    assert (logits.grad[~targets.bool()] > 0).all()
+    extreme = torch.tensor([[1000., -1000., -1000., 1000.]], requires_grad=True)
+    hard = training.zlpr_loss(extreme, targets[1:2])
+    assert torch.isfinite(hard)
+    hard.backward()
+    torch.testing.assert_close(extreme.grad, torch.tensor([[0., 0., -1., 1.]]))
+
+
 def test_competition_is_local_with_ties_and_multiple_winners():
     scores = torch.tensor([[[0.8, 0.1, 0.7], [0.3, 0.7, 0.7], [0.2, 0.2, 0.1]]])
     expected = torch.tensor([[[0.5, -0.6, 0.], [-0.5, 0.5, 0.], [-0.6, -0.5, -0.6]]])
@@ -162,8 +177,10 @@ def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms
         disjoint_pool(source + [({"id": "alias", "recording_id": "fit"}, b"")], {"fit"})
 
 
-@pytest.mark.parametrize("serving_buckets,length_aware", [(False, False), (True, False), (True, True)])
-def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch, serving_buckets, length_aware):
+@pytest.mark.parametrize("serving_buckets,length_aware,zlpr", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch, serving_buckets, length_aware, zlpr):
     words = [f"word{number:03d}" for number in range(CANDIDATES)]
     full = ["private", *words]
     source = "example:train"
@@ -202,11 +219,12 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     training.train(SimpleNamespace(catalog=None, roots=None, gemma_base=tmp_path, v3_adapter=tmp_path / "adapter",
                                    language="en", samples=2, seed=980, epochs=1, output=output,
                                    disjoint_fit_pool=True, competitive=True, serving_buckets=serving_buckets,
-                                   length_aware=length_aware))
+                                   length_aware=length_aware, zlpr=zlpr))
     embedder.encode_texts.assert_called_once_with(words)
     pool = (output / "pool.txt").read_bytes()
     data = (output / "reranker.json").read_bytes()
     record = json.loads(data)
+    assert record.get("fit_loss") == ("zlpr" if zlpr else None)
     if serving_buckets:
         graph.validate.assert_called_once()
         graph.encode_token_batch.assert_called_once_with([1, 2])

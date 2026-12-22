@@ -80,20 +80,31 @@ def training_batches(embedder, dataset, words, report, *, graph=None, length_awa
     return batches
 
 
-def fit(batches, seed, epochs, *, competitive=False, length_aware=False):
+def zlpr_loss(logits, targets):
+    """Zero-bounded log-sum-exp over positives and negatives independently per recording."""
+    positive = targets.bool()
+    zero = torch.zeros_like(logits[:, :1])
+    negatives = logits.masked_fill(positive, -torch.inf)
+    positives = (-logits).masked_fill(~positive, -torch.inf)
+    return (torch.logsumexp(torch.cat((zero, negatives), dim=1), dim=1)
+            + torch.logsumexp(torch.cat((zero, positives), dim=1), dim=1)).mean()
+
+
+def fit(batches, seed, epochs, *, competitive=False, length_aware=False, zlpr=False):
     torch.manual_seed(seed)
     generator = random.Random(seed)
     labels = torch.cat([batch[-1] for batch in batches])
     if not labels.any() or labels.all():
         raise ValueError("Need both positive and negative training candidates")
     model = GemmaReranker(competitive=competitive, length_aware=length_aware).to(labels.device)
+    criterion = zlpr_loss if zlpr else binary_cross_entropy_with_logits
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.008)
     for epoch in range(epochs):
         generator.shuffle(batches)
         losses = []
         for *features, targets in batches:
             optimizer.zero_grad(set_to_none=True)
-            loss = binary_cross_entropy_with_logits(model(*features), targets)
+            loss = criterion(model(*features), targets)
             loss.backward()
             optimizer.step()
             losses.append(loss.detach())
@@ -139,7 +150,8 @@ def train(args):
             graph = GraphAudioEncoder(embedder, keep_tokens=True)
             print(f"CUDA graph retrieval check: {graph.validate()}", flush=True)
         batches = training_batches(embedder, dataset, fit_words, report, graph=graph, length_aware=args.length_aware)
-        model = fit(batches, args.seed, args.epochs, competitive=args.competitive, length_aware=args.length_aware)
+        model = fit(batches, args.seed, args.epochs, competitive=args.competitive, length_aware=args.length_aware,
+                    zlpr=args.zlpr)
         stage = Path(temporary) / "fitted"
         stage.mkdir()
         pool = stage / "pool.txt"
@@ -150,6 +162,8 @@ def train(args):
                         pool_sha256=file_digest(pool), pool_size=len(words))
         if graph is not None:
             metadata["fit_audio"] = {"encoder": "cuda_graph", "buckets_s": graph.buckets}
+        if args.zlpr:
+            metadata["fit_loss"] = "zlpr"
         if args.disjoint_fit_pool:
             metadata["fit_pool"] = {
                 "source": "train_excluding_fit_recordings", "size": len(fit_words),
@@ -170,6 +184,7 @@ def main():
     parser.add_argument("--samples", type=int, default=4096)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--competitive", action="store_true", help="Learn global and time-local competitor margins")
+    parser.add_argument("--zlpr", action="store_true", help="Use per-recording zero-bounded ranking instead of BCE")
     parser.add_argument("--length-aware", action="store_true",
                         help="Extend competitive reranking with word-length-dependent audio spans")
     parser.add_argument("--serving-buckets", action="store_true",
