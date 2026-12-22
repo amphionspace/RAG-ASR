@@ -171,11 +171,7 @@ def load(model_path: str, adapter_ckpt: str, device: str, compile_model: bool = 
         from rag_asr.gemma_graph import GraphAudioEncoder
 
         _graph = GraphAudioEncoder(emb, keep_tokens=keep_tokens)
-        rng = np.random.default_rng(0)
-        chk = _graph.check_against_processor([(rng.standard_normal(int(s * SAMPLE_RATE)) * 0.05).astype(np.float32)
-                                              for s in (0.5, 3.3, 9.7, 29.9)])
-        if chk["inputs_match"] != chk["n"] or chk["cos_min"] < 0.999:
-            raise RuntimeError(f"CUDA-graph audio path disagrees with the stock path: {chk}")
+        chk = _graph.validate()
         if keep_tokens:
             print(f"CUDA graph retrieval check: {chk}", flush=True)
     if compile_text:

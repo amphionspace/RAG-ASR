@@ -326,12 +326,16 @@ def test_similarity_threshold_is_inclusive(monkeypatch, path, threshold):
     monkeypatch.setattr(svc, "_embedder", None)
     monkeypatch.setattr(svc, "_info", {})
     monkeypatch.setattr(svc, "_sha256", Mock(return_value="fake"))
-    encoder = Mock()
     if path == "audio":
+        from rag_asr.gemma_graph import GraphAudioEncoder
+
+        encoder = object.__new__(GraphAudioEncoder)
+        encoder.check_against_processor = Mock()
         monkeypatch.setattr(svc, "_graph", None)
         monkeypatch.setattr("rag_asr.gemma_graph.GraphAudioEncoder", Mock(return_value=encoder))
         check = encoder.check_against_processor
     else:
+        encoder = Mock()
         monkeypatch.setattr(svc, "_text", None)
         monkeypatch.setattr("rag_asr.gemma_text_compiled.CompiledTextEncoder", Mock(return_value=encoder))
         check = encoder.check_against_stock
