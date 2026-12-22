@@ -57,10 +57,11 @@ class _Backbone(torch.nn.Module):
 class GraphAudioEncoder:
     """``encode(wav) -> (dim,)`` for one 16 kHz float32 waveform, via per-bucket CUDA graphs. Not thread-safe."""
 
-    def __init__(self, emb: GemmaEmbedder, buckets_s: Sequence[float] = DEFAULT_BUCKETS_S):
+    def __init__(self, emb: GemmaEmbedder, buckets_s: Sequence[float] = DEFAULT_BUCKETS_S, *, keep_tokens=False):
         if emb.audio_tower is None:
             raise ValueError("GraphAudioEncoder needs trained towers (adapter_ckpt)")
         self.emb, self.dev = emb, emb.device
+        self.keep_tokens = keep_tokens
         proc, model = emb.processor, emb.model
         fe = proc.feature_extractor
         if fe.preemphasis or fe.dither or fe.input_scale_factor != 1.0 or fe.per_bin_mean is not None \
@@ -146,9 +147,13 @@ class GraphAudioEncoder:
         stock = tower.backbone
         tower.backbone = _Backbone(self._backbone)
         try:
-            return tower.encode({"input_ids": st["input_ids"], "attention_mask": st["attention_mask"],
-                                 "input_features": self._logmel(st["wav"], st["input_features_mask"]),
-                                 "input_features_mask": st["input_features_mask"]})
+            inputs = {"input_ids": st["input_ids"], "attention_mask": st["attention_mask"],
+                      "input_features": self._logmel(st["wav"], st["input_features_mask"]),
+                      "input_features_mask": st["input_features_mask"]}
+            if self.keep_tokens and st["input_ids"].shape[0] == 1:
+                pooled, hidden = tower.encode_with_tokens(inputs)
+                return pooled, hidden, st["input_ids"].eq(self.audio_id)
+            return tower.encode(inputs)
         finally:
             tower.backbone = stock
 
@@ -192,7 +197,7 @@ class GraphAudioEncoder:
 
         return encode
 
-    def encode(self, wav: np.ndarray) -> np.ndarray:
+    def _replay(self, wav: np.ndarray):
         b = self.bucket_of(len(wav))
         x = self.prepare(np.asarray(wav, np.float32), b)
         g, st, pinned, out = self.graphs[b]
@@ -200,11 +205,24 @@ class GraphAudioEncoder:
             pinned[k].numpy()[...] = x[k]
             st[k].copy_(pinned[k], non_blocking=True)
         g.replay()
+        return out
+
+    def encode_tokens(self, wav: np.ndarray):
+        """Borrow GPU outputs until the next replay. The caller must hold the encoder lock."""
+        if not self.keep_tokens:
+            raise RuntimeError("Token outputs not enabled during graph capture")
+        return self._replay(wav)
+
+    def encode(self, wav: np.ndarray) -> np.ndarray:
+        out = self._replay(wav)
+        if self.keep_tokens:
+            out = out[0]
         return out[0].float().cpu().numpy()
 
     def check_against_processor(self, wavs: Sequence[np.ndarray]) -> dict:
         """Inputs equal to the processor's, GPU log-mel error, and embedding cosine to the stock eager path."""
         proc, ok, err, cos = self.emb.processor, 0, 0.0, []
+        bucket_cos, unpadded_cos = [], []
         for sample, wav in enumerate(wavs, start=1):
             p = proc(audio=[wav], sampling_rate=SAMPLE_RATE, return_tensors="pt")
             x = self.prepare(wav, self.bucket_of(len(wav)))
@@ -215,12 +233,34 @@ class GraphAudioEncoder:
             with torch.no_grad():
                 gm = self._logmel(torch.from_numpy(x["wav"]).to(self.dev),
                                   torch.from_numpy(x["input_features_mask"]).to(self.dev))[0, :fr]
-                ref = self.emb.encode_audios([wav])[0].float().cpu().numpy()
+                if self.keep_tokens:
+                    pooled, unpadded, mask = self.emb.encode_audio_tokens([wav])
+                    graph_pooled, graph_hidden, graph_mask = self.encode_tokens(wav)
+                    if not torch.equal(graph_mask[:, :n], mask) or graph_mask[:, n:].any() or not mask.any():
+                        raise RuntimeError(f"Inconsistent audio token mask at sample {sample}")
+                    padded = {key: torch.from_numpy(value).to(self.dev) for key, value in x.items()}
+                    padded["input_features"] = self._logmel(padded.pop("wav"), padded["input_features_mask"])
+                    _, hidden = self.emb.audio_tower.encode_with_tokens(padded)
+                    actual = graph_hidden[graph_mask]
+                    reference = F.cosine_similarity(hidden[graph_mask], actual, dim=-1).mean().item()
+                    original = F.cosine_similarity(unpadded[mask], actual, dim=-1).mean().item()
+                    if not (reference >= 0.999 and np.isfinite(original)):
+                        raise RuntimeError(f"Inconsistent local audio features at sample {sample}: "
+                                           f"same bucket={reference}, unpadded={original}")
+                    bucket_cos.append(reference)
+                    unpadded_cos.append(original)
+                    ref = pooled[0].float().cpu().numpy()
+                    vector = graph_pooled[0].float().cpu().numpy()
+                else:
+                    ref = self.emb.encode_audios([wav])[0].float().cpu().numpy()
+                    vector = self.encode(wav)
             err = max(err, (gm.cpu() - p["input_features"][0]).abs().max().item())
-            vector = self.encode(wav)
             with np.errstate(divide="ignore", invalid="ignore"):
                 similarity = float(vector @ ref / (np.linalg.norm(vector) * np.linalg.norm(ref)))
             if not np.isfinite(similarity):
                 raise RuntimeError(f"Non-finite audio cosine similarity at sample {sample}: {similarity}")
             cos.append(similarity)
-        return {"n": len(wavs), "inputs_match": ok, "logmel_max_abs_err": err, "cos_min": min(cos)}
+        result = {"n": len(wavs), "inputs_match": ok, "logmel_max_abs_err": err, "cos_min": min(cos)}
+        if self.keep_tokens:
+            result.update(token_bucket_cos_min=min(bucket_cos), token_unpadded_cos_min=min(unpadded_cos))
+        return result

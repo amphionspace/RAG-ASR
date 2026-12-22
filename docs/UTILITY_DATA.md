@@ -51,6 +51,57 @@ ae open-audio-llm vllm --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS"
 
 标注命中概率只是第一版的选词依据。整句收益用同一 ASR、同一录音和解码参数实测。去掉 `--gemma-selector` 和 `--min-probability` 生成固定数量对照，或用 `--no-hotwords` 替换 `--retrieved-hotwords` 做无提示对照。先检查 CER/WER、标注热词召回和干扰词误出，再看平均送词数、P95 与空列表比例。调参只用 `dev`。同等识别效果下优先选更短的列表。实际延迟和输入 token 成本需另测。
 
+## 单次编码的局部重排
+
+该功能默认关闭，适用于单一固定词表的离线联调。线上调用方仍然管理自己的词表。服务启动时将词向量载入显存。每句只运行一次 Gemma，将整句向量与词表做内积，对前 100 个候选并行计算局部相似度。重排头有 164 个可训练参数，结合整句分数、相对分差和 1、3、9 个音频 token 窗口的局部匹配。每个候选独立判定，按分数排序后最多返回 50 个，允许空列表。训练时只用实际召回的候选和原有标注，保留无词句，不补入漏召回的正例。
+
+### 训练与启动
+
+在原有 Gemma v3 和 ADC 环境中，按语言分别训练。下例使用中文。训练只写 `pool.txt` 和 `reranker.json`，中间特征不落盘。部署前核对底座、适配器、文本提示和有序词表的摘要。更换词表需重新验证。
+
+```bash
+LANGUAGE=zh
+FIT="$OUT/rerank/$LANGUAGE"
+python -m rag_asr.train_gemma_reranker --catalog "$AUDIO_DATA_CATALOG" --roots "$AUDIO_DATA_ROOTS_FILE" \
+  --gemma-base "$GEMMA_BASE" --v3-adapter "$V3_ADAPTER" --language "$LANGUAGE" \
+  --samples 4096 --epochs 10 --seed 980 --output "$FIT"
+python scripts/serve_gemma_embed.py --model-path "$GEMMA_BASE" --adapter-ckpt "$V3_ADAPTER" \
+  --cuda-graphs --reranker "$FIT/reranker.json" --rerank-pool "$FIT/pool.txt"
+```
+
+启动时用同一补齐长度的普通前向校验 CUDA Graph 的局部特征。不同补齐长度会影响局部特征，需在目标推理路径上确定门限。`POST /retrieve/audio` 接收和 `/embed/audio` 相同的 PCM 字段，另传 `pool_sha256`、`top_k`、`coarse_only` 和可选 `min_probability`。返回的 `indices` 是词表从零开始的行号。池摘要不一致时返回 HTTP 409。音频 token 不离开设备。关闭服务端重排只需省略启动时的两个重排参数。
+
+### 开发集对照
+
+使用包含 AmphionEval !220 的 `ae`。在另一个终端中指定相同的 `FIT`、调参集清单及适配器摘要。固定数量的重排对照去掉 `--min-probability`，同卡粗召回对照再加 `--coarse-only`。每次使用新的输出路径。对照轮次使用相同的 `-n` 和录音顺序。
+
+```bash
+RERANKER_SHA256=$(sha256sum "$FIT/reranker.json" | cut -d' ' -f1)
+ae open-audio-llm hotword-retrieve --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS" \
+  --pool "$FIT/pool.txt" --adapter-sha256 "$V3_SHA256" --gemma-reranker-sha256 "$RERANKER_SHA256" \
+  --top-k 50 --min-probability 0.05 -n 768 --output ranked.jsonl > ranked.report.json
+ae open-audio-llm vllm --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS" \
+  --model "$SERVED_MODEL" --port 18091 --backend chat --prompt-style qwen3_asr --no-language \
+  --retrieved-hotwords ranked.jsonl -n 768 --concurrency 24 --output ranked.asr.json
+```
+
+2026-12-22 在 `asr/cv-hotword-retrieval-dev@v1-20261221` 每种语言前 768 句试跑。以下各格依次为中文 / 英文。中文词表有 26,465 词，英文 447,928 词。按句去重后与词表精确匹配的标注共 332 / 389 个，全部标注共 996 / 646 个。命中列只统计提示列表中的标注词。识别使用 `AmphionASR-1.7B` 的 `v3-ar-r7-confgate`，输入 token 包括音频、指令及热词。原动态策略使用先前 `ae` 导出的同批次 v3 列表，原检索路径的延迟不参与比较。
+
+| 策略 | 平均送词 | 命中数 | 检索 P95（ms） | 平均输入 token | 中文 CER / 英文 WER（%） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 无提示 | 0 / 0 | 0 / 0 | — | 81.5 / 96.4 | 9.86 / 4.25 |
+| 原动态 0.005 | 18.42 / 14.55 | 280 / 350 | — | 157.3 / 147.6 | 10.62 / 4.80 |
+| 粗排 50 | 50 / 50 | 289 / 368 | 23.70 / 24.23 | 275.4 / 269.6 | 9.80 / 4.75 |
+| 重排 50 | 50 / 50 | 286 / 362 | 23.83 / 24.67 | 276.9 / 270.6 | 9.97 / 4.80 |
+| 粗排 5 | 5 / 5 | 234 / 290 | 23.20 / 24.20 | 103.3 / 114.4 | 10.67 / 5.31 |
+| 重排 5 | 5 / 5 | 239 / 291 | 23.53 / 24.35 | 103.5 / 114.9 | 10.98 / 5.16 |
+| 重排动态 0.05 | 4.21 / 2.01 | 245 / 251 | 23.53 / 24.75 | 101.0 / 104.5 | 10.23 / 5.17 |
+| 重排动态 0.005 | 24.63 / 10.43 | 283 / 330 | 23.65 / 24.48 | 181.0 / 134.2 | 10.06 / 5.21 |
+
+检索和解码分开运行。检索在单张 A800 上用同一服务、同一路径，预热后逐句测本机 HTTP 往返。动态 0.05 的 P50 为 20.27 / 21.96 ms，P99 为 25.80 / 26.35 ms，空列表有 89 / 215 句。分位数来自独立轮次，包含运行抖动。该结果不覆盖启动建库、音频准备、线上并发排队或 ASR 端到端延迟。启动校验的四个合成输入中，同长度局部特征平均余弦相似度最低为 0.99999994，与未补齐前向比较最低为 0.97082。
+
+重排改善了前 5 位命中，整句错率未稳定改善。动态 0.05 相比粗排 50 节省约 63% / 61% 的总输入 token，整句错率上升 0.43 / 0.42 个百分点。保留现有默认路径。仅做开发集试跑，不发布为正式成绩。
+
 ## 历史实验与复现
 
 下文保留按教师初稿加权的试训方法，供复核已有登记和实验。动态选词不走这条训练流程。

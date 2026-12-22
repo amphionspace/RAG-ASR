@@ -9,7 +9,7 @@ from rag_asr.gemma_text_compiled import CompiledTextEncoder
 
 
 def check_audio(scores):
-    encoder = Mock(dev="cpu")
+    encoder = Mock(dev="cpu", keep_tokens=False)
     encoder.emb.processor.return_value = {
         "input_ids": torch.ones(1, 1),
         "input_features": torch.zeros(1, 1, 1),
