@@ -14,7 +14,7 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 
 from .gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
 from .gemma_graph import GraphAudioEncoder
-from .gemma_rerank import CANDIDATES, GemmaReranker, local_features, shortlist, span_features, span_widths
+from .gemma_rerank import CANDIDATES, FragmentIndex, GemmaReranker, candidate_features, span_widths
 from .hotwords import hotword_dedupe_key, normalize_hotword
 from .utility_data import VERSION, digest_ids, rows, utility_manifests
 from .utility_pilot import GEMMA_SHA256, V3_SHA256, file_digest, prepare
@@ -42,14 +42,15 @@ def disjoint_pool(supervisions, fit_ids):
 
 
 @torch.no_grad()
-def training_batches(embedder, dataset, words, report, *, graph=None, length_aware=False):
+def training_batches(embedder, dataset, words, report, *, graph=None, length_aware=False, ordered=False):
     if not report["source"].endswith(":train") or len(words) < CANDIDATES:
         raise ValueError("Expected a training selection and at least 100 eligible candidates")
     vocabulary = embedder.encode_texts(words).to(embedder.device)
     if len(vocabulary) != len(words) or not torch.isfinite(vocabulary).all():
         raise ValueError("Invalid training vocabulary")
     keys = [hotword_dedupe_key(word) for word in words]
-    widths = span_widths(words, embedder.device) if length_aware else None
+    widths = span_widths(words, embedder.device) if length_aware or ordered else None
+    fragments = FragmentIndex(words, embedder) if ordered else None
     encode = graph.encode_token_batch if graph is not None else embedder.encode_audio_tokens
     seen = set()
     batches = []
@@ -60,21 +61,14 @@ def training_batches(embedder, dataset, words, report, *, graph=None, length_awa
                 raise ValueError("Unexpected training source or duplicate ID")
             seen.add(item["id"])
         pooled, hidden, mask = encode([item["audio"] for item in batch])
-        scores, indices = shortlist(pooled, vocabulary)
-        local = local_features(hidden, mask, vocabulary[indices])
-        if not mask.any(dim=1).all() or not torch.isfinite(local).all() or not torch.isfinite(scores).all():
+        indices, features = candidate_features(pooled, hidden, mask, vocabulary, widths, fragments)
+        if not mask.any(dim=1).all() or any(not torch.isfinite(value).all() for value in features):
             raise ValueError("Empty audio or non-finite training features")
         targets = []
         for item, positions in zip(batch, indices.tolist(), strict=True):
             gold = {hotword_dedupe_key(normalize_hotword(word)) for word in item["hotwords"]}
             targets.append([keys[position] in gold for position in positions])
-        features = (scores, local, mask)
-        if widths is not None:
-            spans = span_features(local[..., 0], mask, widths[indices])
-            if not torch.isfinite(spans).all():
-                raise ValueError("Non-finite training spans")
-            features += (spans,)
-        batches.append((*features, scores.new_tensor(targets)))
+        batches.append((*features, pooled.new_tensor(targets)))
     if digest_ids(seen) != report["ids_sha256"]:
         raise ValueError("Training selection changed")
     return batches
@@ -90,13 +84,13 @@ def zlpr_loss(logits, targets):
             + torch.logsumexp(torch.cat((zero, positives), dim=1), dim=1)).mean()
 
 
-def fit(batches, seed, epochs, *, competitive=False, length_aware=False, zlpr=False):
+def fit(batches, seed, epochs, *, competitive=False, length_aware=False, zlpr=False, ordered=False):
     torch.manual_seed(seed)
     generator = random.Random(seed)
     labels = torch.cat([batch[-1] for batch in batches])
     if not labels.any() or labels.all():
         raise ValueError("Need both positive and negative training candidates")
-    model = GemmaReranker(competitive=competitive, length_aware=length_aware).to(labels.device)
+    model = GemmaReranker(competitive=competitive, length_aware=length_aware, ordered=ordered).to(labels.device)
     criterion = zlpr_loss if zlpr else binary_cross_entropy_with_logits
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.008)
     for epoch in range(epochs):
@@ -149,9 +143,10 @@ def train(args):
         if args.serving_buckets:
             graph = GraphAudioEncoder(embedder, keep_tokens=True)
             print(f"CUDA graph retrieval check: {graph.validate()}", flush=True)
-        batches = training_batches(embedder, dataset, fit_words, report, graph=graph, length_aware=args.length_aware)
+        batches = training_batches(embedder, dataset, fit_words, report, graph=graph, length_aware=args.length_aware,
+                                   ordered=args.ordered)
         model = fit(batches, args.seed, args.epochs, competitive=args.competitive, length_aware=args.length_aware,
-                    zlpr=args.zlpr)
+                    zlpr=args.zlpr, ordered=args.ordered)
         stage = Path(temporary) / "fitted"
         stage.mkdir()
         pool = stage / "pool.txt"
@@ -187,6 +182,8 @@ def main():
     parser.add_argument("--zlpr", action="store_true", help="Use per-recording zero-bounded ranking instead of BCE")
     parser.add_argument("--length-aware", action="store_true",
                         help="Extend competitive reranking with word-length-dependent audio spans")
+    parser.add_argument("--ordered", action="store_true",
+                        help="Include spelling order in the best length-aware span for each candidate")
     parser.add_argument("--serving-buckets", action="store_true",
                         help="Fit from individual CUDA graph replays using the serving length buckets")
     parser.add_argument("--disjoint-fit-pool", action="store_true",
