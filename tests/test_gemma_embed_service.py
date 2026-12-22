@@ -56,6 +56,22 @@ def test_health(client):
     assert client.get("/health").json() == {"status": "ok", "dim": DIM, "model_fingerprint": "fake"}
 
 
+def test_retrieval_is_opt_in_and_checks_pool_and_cap(client, monkeypatch):
+    payload = {"pcm_s16le_base64": _pcm([2] * 1600), "pool_sha256": "pool"}
+    assert client.post("/retrieve/audio", json=payload).status_code == 404
+    retriever = Mock(info={"pool_sha256": "pool"})
+    retriever.retrieve.return_value = []
+    monkeypatch.setattr(svc.app.state, "retriever", retriever, raising=False)
+    for change, status in [({"top_k": True}, 400), ({"top_k": 51}, 400), ({"pool_sha256": "other"}, 409),
+                           ({"min_probability": True}, 400), ({"coarse_only": True, "min_probability": 0.1}, 400)]:
+        with pytest.raises(svc.HTTPException) as raised:
+            svc.retrieve_audio({**payload, **change})
+        assert raised.value.status_code == status
+    retriever.retrieve.assert_not_called()
+    assert svc.retrieve_audio({**payload, "min_probability": 0.1}) == {"pool_sha256": "pool", "indices": []}
+    retriever.retrieve.assert_called_once()
+
+
 def test_service_reports_local_base_weights_separately_from_adapter(monkeypatch, tmp_path):
     monkeypatch.setattr("rag_asr.gemma_embed.GemmaEmbedder", Mock(return_value=FakeEmbedder()))
     monkeypatch.setattr(svc, "_embedder", None)

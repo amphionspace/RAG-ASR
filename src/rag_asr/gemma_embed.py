@@ -80,7 +80,7 @@ class _GemmaTower(nn.Module):
 
     finetune = False
 
-    def encode(self, inputs) -> torch.Tensor:
+    def encode_with_tokens(self, inputs) -> tuple[torch.Tensor, torch.Tensor]:
         if self.finetune:
             # fp32 audio encoder + bf16 language model; gradients flow through the frozen LM.
             device_type = inputs["input_ids"].device.type
@@ -94,7 +94,10 @@ class _GemmaTower(nn.Module):
                 hidden = self.backbone(**inputs).last_hidden_state.float() / HIDDEN_SCALE
         hidden = hidden + self.adapter(hidden)
         lengths = inputs["attention_mask"].sum(dim=1).long()
-        return F.normalize(self.pool(hidden, lengths), dim=-1)
+        return F.normalize(self.pool(hidden, lengths), dim=-1), hidden
+
+    def encode(self, inputs) -> torch.Tensor:
+        return self.encode_with_tokens(inputs)[0]
 
 
 class GemmaAudioTower(_GemmaTower):
@@ -240,3 +243,12 @@ class GemmaEmbedder:
             padding=True,
         )
         return self._embed(inputs, self.audio_tower)
+
+    @torch.no_grad()
+    def encode_audio_tokens(self, wavs: Sequence[np.ndarray]):
+        if self.audio_tower is None:
+            raise ValueError("Audio reranking requires a trained Gemma adapter")
+        inputs = self.processor(audio=list(wavs), sampling_rate=SAMPLE_RATE, return_tensors="pt", padding=True)
+        inputs = {name: value.to(self.device) for name, value in inputs.items()}
+        pooled, hidden = self.audio_tower.encode_with_tokens(inputs)
+        return pooled, hidden, inputs["input_ids"].eq(self.processor.audio_token_id)
