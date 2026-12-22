@@ -71,6 +71,12 @@ python scripts/serve_gemma_embed.py --model-path "$GEMMA_BASE" --adapter-ckpt "$
 
 启动时用同一补齐长度的普通前向校验 CUDA Graph 的局部特征。不同补齐长度会影响局部特征，需在目标推理路径上确定门限。`POST /retrieve/audio` 接收和 `/embed/audio` 相同的 PCM 字段，另传 `pool_sha256`、`top_k`、`coarse_only` 和可选 `min_probability`。返回的 `indices` 是词表从零开始的行号。池摘要不一致时返回 HTTP 409。音频 token 不离开设备。关闭服务端重排只需省略启动时的两个重排参数。
 
+### 同一位置的候选分差
+
+训练时加 `--competitive`，写到新的 `--output` 目录。原版 `gemma-local-reranker/1` 仍是训练默认。服务根据权重文件的 `schema` 选择结构，`gemma-local-reranker/2` 有 276 个可训练参数。两版共用同一套训练标注、候选池和音频编码。第二版多看 7 个分数，包括整句分差、三个时间尺度的最大局部分差和三个注意力加权分差。每个位置上，候选得分减去其余候选的最高分。并列第一时分差为零，只有一个候选时也记零。不同时间位置可以支持不同的词。最终每个词仍独立过门限。
+
+先比较同一 ASR 上无提示、粗排 50、原版动态和第二版动态的中文 CER 与英文 WER。按语种检查在相近池内命中数下送了多少词，以及无标注、标注全在词表外、池内单词和多词四组的表现。`ae open-audio-llm hotword-retrieve` 的 `exact_by_coverage` 给出各组的送词数、命中数和空列表句数，`exact_set` 统计恰好送齐池内标注且没有多送的句数。没有标注的提示也可能有用，最终仍看真实解码结果。仅在识别效果满足要求的方案之间比较输入 token、检索延迟和并发排队时间。
+
 ### 开发集对照
 
 使用包含 AmphionEval !220 的 `ae`。在另一个终端中指定相同的 `FIT`、调参集清单及适配器摘要。固定数量的重排对照去掉 `--min-probability`，同卡粗召回对照再加 `--coarse-only`。每次使用新的输出路径。对照轮次使用相同的 `-n` 和录音顺序。

@@ -14,6 +14,7 @@ from torch.nn import functional as functional
 CANDIDATES = 100
 LIMIT = 50
 SCHEMA = "gemma-local-reranker/1"
+COMPETITIVE_SCHEMA = "gemma-local-reranker/2"
 
 
 def shortlist(pooled, vocabulary):
@@ -34,18 +35,29 @@ def local_features(hidden, audio_mask, candidates):
     return torch.stack(scales, dim=-1)
 
 
+def competitor_margin(values):
+    """Compare each candidate to its strongest rival at the same position and scale."""
+    if values.shape[1] == 1:
+        return torch.zeros_like(values)
+    best, second = values.topk(2, dim=1).values.split(1, dim=1)
+    return values - torch.where(values == best, second, best)
+
+
 class GemmaReranker(nn.Module):
     """Learn temporal attention for each candidate and an independent acceptance logit."""
 
-    def __init__(self):
+    def __init__(self, *, competitive=False):
         super().__init__()
+        self.competitive = competitive
         self.attention = nn.Parameter(torch.tensor([10., 20., 10.]))
-        self.classifier = nn.Sequential(nn.Linear(8, 16), nn.SiLU(), nn.Linear(16, 1))
+        self.classifier = nn.Sequential(nn.Linear(15 if competitive else 8, 16), nn.SiLU(), nn.Linear(16, 1))
 
     @classmethod
     def load(cls, data, pool, info):
         record = json.loads(data)
-        expected = {"schema": SCHEMA, "candidates": CANDIDATES, "pool_sha256": hashlib.sha256(pool).hexdigest(),
+        if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA):
+            raise ValueError("Unknown reranker schema")
+        expected = {"candidates": CANDIDATES, "pool_sha256": hashlib.sha256(pool).hexdigest(),
                     "pool_size": len(pool.splitlines())}
         for field in ("model_sha256", "adapter_sha256", "text_prompt"):
             if not info.get(field):
@@ -53,7 +65,7 @@ class GemmaReranker(nn.Module):
             expected[field] = info[field]
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError("Reranker does not match the model or pool")
-        model = cls()
+        model = cls(competitive=record["schema"] == COMPETITIVE_SCHEMA)
         model.load_state_dict({key: torch.tensor(value) for key, value in record["weights"].items()})
         if any(not parameter.isfinite().all() for parameter in model.parameters()):
             raise ValueError("Invalid reranker weights")
@@ -66,6 +78,12 @@ class GemmaReranker(nn.Module):
         peak = local.masked_fill(~valid.unsqueeze(-1), -1.).amax(dim=2)
         global_scores = torch.stack((scores, scores - scores.amin(dim=1, keepdim=True)), dim=-1)
         features = torch.cat((global_scores, peak, evidence), dim=-1)
+        if self.competitive:
+            margin = competitor_margin(local)
+            local_lead = margin.masked_fill(~valid.unsqueeze(-1), -2.).amax(dim=2)
+            attended_lead = (margin * attention.unsqueeze(-1)).sum(dim=2)
+            global_lead = competitor_margin(scores).unsqueeze(-1)
+            features = torch.cat((features, global_lead, local_lead, attended_lead), dim=-1)
         return self.classifier(features * 10).squeeze(-1)
 
     def rank(self, pooled, hidden, audio_mask, vocabulary):
