@@ -10,11 +10,14 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
+from .hotwords import is_char_based_script
+
 
 CANDIDATES = 100
 LIMIT = 50
 SCHEMA = "gemma-local-reranker/1"
 COMPETITIVE_SCHEMA = "gemma-local-reranker/2"
+SPAN_SCHEMA = "gemma-local-reranker/3"
 
 
 def shortlist(pooled, vocabulary):
@@ -43,19 +46,54 @@ def competitor_margin(values):
     return values - torch.where(values == best, second, best)
 
 
+def span_widths(words, device):
+    """Approximate duration at 25 audio tokens/s for the Chinese and English pilot pools."""
+    widths = []
+    for word in words:
+        letters = sum(char.isalnum() for char in word)
+        widths.append(max(3, min(50, letters * (5 if is_char_based_script(word) else 2))))
+    return torch.tensor(widths, device=device, dtype=torch.long)
+
+
+def span_features(similarity, audio_mask, widths):
+    """Find each word's strongest contiguous span, excluding padding and non-audio positions."""
+    valid = audio_mask[:, None, :]
+    count = valid.sum(dim=-1).clamp_min(1)
+    size = torch.minimum(widths, count).unsqueeze(-1)
+    end = torch.arange(1, similarity.shape[-1] + 1, device=similarity.device)
+    start = (end - size).clamp_min(0)
+
+    def window_sum(values):
+        prefix = functional.pad(values.cumsum(dim=-1), (1, 0))
+        return prefix[..., 1:] - prefix.expand(-1, similarity.shape[1], -1).gather(-1, start)
+
+    complete = window_sum(valid) == size
+    scores = similarity.masked_fill(~valid, 0)
+    means = window_sum(scores) / size
+    peak, position = means.masked_fill(~complete, -torch.inf).max(dim=-1, keepdim=True)
+    margin = window_sum(competitor_margin(scores)) / size
+    support = margin.gather(-1, position).squeeze(-1)
+    best = peak.squeeze(-1)
+    features = torch.stack((widths.log() / 10, best, best - scores.sum(dim=-1) / count, support), dim=-1)
+    return features.masked_fill(~complete.any(dim=-1, keepdim=True), 0.)
+
+
 class GemmaReranker(nn.Module):
     """Learn temporal attention for each candidate and an independent acceptance logit."""
 
-    def __init__(self, *, competitive=False):
+    def __init__(self, *, competitive=False, length_aware=False):
         super().__init__()
-        self.competitive = competitive
+        self.competitive = competitive or length_aware
+        self.length_aware = length_aware
+        self.schema = SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA if competitive else SCHEMA
         self.attention = nn.Parameter(torch.tensor([10., 20., 10.]))
-        self.classifier = nn.Sequential(nn.Linear(15 if competitive else 8, 16), nn.SiLU(), nn.Linear(16, 1))
+        inputs = 8 + 7 * self.competitive + 4 * length_aware
+        self.classifier = nn.Sequential(nn.Linear(inputs, 16), nn.SiLU(), nn.Linear(16, 1))
 
     @classmethod
-    def load(cls, data, pool, info):
+    def load(cls, data, pool, info, *, graph=None):
         record = json.loads(data)
-        if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA):
+        if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA, SPAN_SCHEMA):
             raise ValueError("Unknown reranker schema")
         expected = {"candidates": CANDIDATES, "pool_sha256": hashlib.sha256(pool).hexdigest(),
                     "pool_size": len(pool.splitlines())}
@@ -65,13 +103,18 @@ class GemmaReranker(nn.Module):
             expected[field] = info[field]
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError("Reranker does not match the model or pool")
-        model = cls(competitive=record["schema"] == COMPETITIVE_SCHEMA)
+        if "fit_audio" in record:
+            if graph is None or not graph.keep_tokens or record["fit_audio"] != {
+                "encoder": "cuda_graph", "buckets_s": graph.buckets,
+            }:
+                raise ValueError("Reranker requires the CUDA graph audio buckets used during fitting")
+        model = cls(competitive=record["schema"] == COMPETITIVE_SCHEMA, length_aware=record["schema"] == SPAN_SCHEMA)
         model.load_state_dict({key: torch.tensor(value) for key, value in record["weights"].items()})
         if any(not parameter.isfinite().all() for parameter in model.parameters()):
             raise ValueError("Invalid reranker weights")
         return model.eval()
 
-    def forward(self, scores, local, audio_mask):
+    def forward(self, scores, local, audio_mask, spans=None):
         valid = audio_mask[:, None, :]
         attention = (local @ self.attention).masked_fill(~valid, -1e4).softmax(dim=-1)
         evidence = (local * attention.unsqueeze(-1)).sum(dim=2)
@@ -84,12 +127,17 @@ class GemmaReranker(nn.Module):
             attended_lead = (margin * attention.unsqueeze(-1)).sum(dim=2)
             global_lead = competitor_margin(scores).unsqueeze(-1)
             features = torch.cat((features, global_lead, local_lead, attended_lead), dim=-1)
+        if self.length_aware:
+            if spans is None:
+                raise ValueError("Length-aware reranking requires candidate span features")
+            features = torch.cat((features, spans), dim=-1)
         return self.classifier(features * 10).squeeze(-1)
 
-    def rank(self, pooled, hidden, audio_mask, vocabulary):
+    def rank(self, pooled, hidden, audio_mask, vocabulary, widths=None):
         scores, indices = shortlist(pooled, vocabulary)
         local = local_features(hidden, audio_mask, vocabulary[indices])
-        logits = self(scores, local, audio_mask)
+        spans = span_features(local[..., 0], audio_mask, widths[indices]) if widths is not None else None
+        logits = self(scores, local, audio_mask, spans)
         return indices, logits.masked_fill(~audio_mask.any(dim=1, keepdim=True), -torch.inf)
 
 
@@ -110,13 +158,14 @@ class LocalRetriever:
     def __init__(self, embedder, graph, model_data, pool, info):
         self.embedder = embedder
         self.graph = graph
-        self.model = GemmaReranker.load(model_data, pool, info).to(embedder.device)
+        self.model = GemmaReranker.load(model_data, pool, info, graph=graph).to(embedder.device)
         words = pool.decode("utf-8").splitlines()
         if not words or len(set(words)) != len(words) or any(
             not word or not word.isprintable() or word.strip() != word or "," in word for word in words
         ):
             raise ValueError("Invalid prompt vocabulary")
         self.vocabulary = embedder.encode_texts(words).to(embedder.device)
+        self.widths = span_widths(words, embedder.device) if self.model.length_aware else None
         if len(self.vocabulary) != len(words) or not torch.isfinite(self.vocabulary).all():
             raise ValueError("Invalid vocabulary embeddings")
         self.info = {"reranker_sha256": hashlib.sha256(model_data).hexdigest(),
@@ -131,7 +180,7 @@ class LocalRetriever:
             scores, indices = shortlist(pooled, self.vocabulary)
             selected = indices[:, :top_k]
         else:
-            indices, scores = self.model.rank(pooled, hidden, mask, self.vocabulary)
+            indices, scores = self.model.rank(pooled, hidden, mask, self.vocabulary, self.widths)
             selected = select(indices, scores, top_k=top_k, min_probability=min_probability)
         valid = torch.isfinite(scores).all(dim=1, keepdim=True) & mask.any(dim=1, keepdim=True)
         result = selected.masked_fill(~valid, -2)[0].tolist()

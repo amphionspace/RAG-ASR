@@ -213,11 +213,34 @@ class GraphAudioEncoder:
             raise RuntimeError("Token outputs not enabled during graph capture")
         return self._replay(wav)
 
+    def encode_token_batch(self, waves: Sequence[np.ndarray]):
+        """Collect independent single-request replays for offline fitting, padding only after encoding."""
+        pooled_rows, hidden_rows, mask_rows = [], [], []
+        for wave in waves:
+            pooled, hidden, mask = self.encode_tokens(wave)
+            pooled_rows.append(pooled[0].clone())
+            hidden_rows.append(hidden[0].clone())
+            mask_rows.append(mask[0].clone())
+            if pooled.is_cuda:
+                torch.cuda.current_stream(pooled.device).synchronize()
+        return (torch.stack(pooled_rows), torch.nn.utils.rnn.pad_sequence(hidden_rows, batch_first=True),
+                torch.nn.utils.rnn.pad_sequence(mask_rows, batch_first=True))
+
     def encode(self, wav: np.ndarray) -> np.ndarray:
         out = self._replay(wav)
         if self.keep_tokens:
             out = out[0]
         return out[0].float().cpu().numpy()
+
+    def validate(self) -> dict:
+        rng = np.random.default_rng(0)
+        checks = self.check_against_processor([
+            (rng.standard_normal(int(seconds * SAMPLE_RATE)) * 0.05).astype(np.float32)
+            for seconds in (0.5, 3.3, 9.7, 29.9)
+        ])
+        if checks["inputs_match"] != checks["n"] or not checks["cos_min"] >= 0.999:
+            raise RuntimeError(f"CUDA-graph audio path disagrees with the stock path: {checks}")
+        return checks
 
     def check_against_processor(self, wavs: Sequence[np.ndarray]) -> dict:
         """Inputs equal to the processor's, GPU log-mel error, and embedding cosine to the stock eager path."""

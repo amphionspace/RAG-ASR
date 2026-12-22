@@ -10,9 +10,10 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from rag_asr import train_gemma_reranker as training
+from rag_asr.gemma_graph import GraphAudioEncoder
 from rag_asr.gemma_rerank import (
-    CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, GemmaReranker, LocalRetriever, competitor_margin,
-    local_features, select, shortlist,
+    CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, SPAN_SCHEMA, GemmaReranker, LocalRetriever, competitor_margin,
+    local_features, select, shortlist, span_features, span_widths,
 )
 from rag_asr.train_gemma_reranker import disjoint_pool, training_batches
 from rag_asr.utility_data import digest_ids
@@ -25,6 +26,21 @@ INFO = {"model_sha256": "a" * 64, "adapter_sha256": "b" * 64, "text_prompt": "ti
 def artifact():
     return dict(INFO, schema=SCHEMA, candidates=CANDIDATES, pool_sha256=hashlib.sha256(POOL).hexdigest(),
                 pool_size=3, weights={key: value.tolist() for key, value in GemmaReranker().state_dict().items()})
+
+
+def test_zlpr_fits_empty_and_multiple_labels_without_cross_recording_competition():
+    logits = torch.zeros(3, 4, requires_grad=True)
+    targets = torch.tensor([[0, 0, 0, 0], [1, 0, 1, 0], [1, 1, 1, 1]])
+    loss = training.zlpr_loss(logits, targets)
+    torch.testing.assert_close(loss, torch.tensor([5., 9., 5.]).log().mean())
+    loss.backward()
+    assert (logits.grad[targets.bool()] < 0).all()
+    assert (logits.grad[~targets.bool()] > 0).all()
+    extreme = torch.tensor([[1000., -1000., -1000., 1000.]], requires_grad=True)
+    hard = training.zlpr_loss(extreme, targets[1:2])
+    assert torch.isfinite(hard)
+    hard.backward()
+    torch.testing.assert_close(extreme.grad, torch.tensor([[0., 0., -1., 1.]]))
 
 
 def test_competition_is_local_with_ties_and_multiple_winners():
@@ -45,20 +61,55 @@ def test_competitive_artifact_round_trip():
         GemmaReranker.load(json.dumps(dict(data, schema="unexpected")), POOL, INFO)
 
 
-@pytest.mark.parametrize("competitive", [False, True])
-def test_padding_and_prompt_tokens_cannot_affect_rank(competitive):
-    model = GemmaReranker(competitive=competitive)
+def test_span_features_require_continuous_audio_and_use_the_rival_in_the_winning_window():
+    assert span_widths(["北京", "New York", "A", "long" * 20], "cpu").tolist() == [10, 14, 3, 50]
+    scores = torch.tensor([[[1., 0., 0., 0., 0.], [0., .5, .5, .5, 0.]]])
+    mask = torch.ones(1, 5, dtype=torch.bool)
+    widths = torch.tensor([[3, 3]])
+    spans = span_features(scores, mask, widths)
+    torch.testing.assert_close(spans[..., 1:], torch.tensor([[[1/3, 1/3 - .2, 0.], [.5, .2, .5]]]))
+    short = span_features(scores, mask, widths + 10)
+    torch.testing.assert_close(short[..., 1], scores.mean(dim=-1))
+    mask[:, 2] = False
+    assert not span_features(scores, mask, widths).any()
+    assert not span_features(scores, torch.zeros_like(mask), widths).any()
+
+
+def test_span_features_follow_each_candidate_in_a_mixed_batch():
+    scores = torch.randn(2, 4, 14)
+    widths = torch.tensor([[3, 7, 10, 50], [8, 3, 15, 4]])
+    valid = torch.zeros(2, 14, dtype=torch.bool)
+    valid[0, 1:11] = True
+    valid[1, 2:6] = True
+    actual = span_features(scores, valid, widths)
+    torch.testing.assert_close(span_features(scores.flip(1), valid, widths.flip(1)), actual.flip(1))
+    for row, positions in enumerate(valid):
+        audio = scores[row, :, positions]
+        for candidate, width in enumerate(widths[row].tolist()):
+            size = min(width, audio.shape[-1])
+            means = audio[candidate].unfold(0, size, 1).mean(dim=1)
+            start = means.argmax().item()
+            others = torch.cat((audio[:candidate], audio[candidate + 1:]))
+            lead = audio[candidate] - others.amax(dim=0)
+            expected = torch.stack((means.max(), means.max() - audio[candidate].mean(), lead[start:start + size].mean()))
+            torch.testing.assert_close(actual[row, candidate, 1:], expected)
+
+
+@pytest.mark.parametrize("competitive,length_aware", [(False, False), (True, False), (True, True)])
+def test_padding_and_prompt_tokens_cannot_affect_rank(competitive, length_aware):
+    model = GemmaReranker(competitive=competitive, length_aware=length_aware)
     pooled = torch.tensor([[0.1, 0.2, 0.3]])
     words = torch.eye(3)
     hidden = torch.randn(1, 7, 3)
     mask = torch.ones(1, 7, dtype=torch.bool)
     padded = torch.nn.functional.pad(hidden, (0, 0, 3, 5), value=1000)
     valid = torch.nn.functional.pad(mask, (3, 5))
-    indices, logits = model.rank(pooled, hidden, mask, words)
-    pad_indices, pad_logits = model.rank(pooled, padded, valid, words)
+    widths = torch.tensor([3, 4, 10]) if length_aware else None
+    indices, logits = model.rank(pooled, hidden, mask, words, widths)
+    pad_indices, pad_logits = model.rank(pooled, padded, valid, words, widths)
     torch.testing.assert_close(indices, pad_indices)
     torch.testing.assert_close(logits, pad_logits)
-    _, empty = model.rank(pooled, padded, ~torch.ones_like(valid), words)
+    _, empty = model.rank(pooled, padded, ~torch.ones_like(valid), words, widths)
     assert torch.isneginf(empty).all()
 
 
@@ -99,6 +150,18 @@ def test_artifact_bound_to_model_and_pool():
         GemmaReranker.load(json.dumps(data), POOL, INFO)
 
 
+def test_retriever_checks_fitting_buckets_before_embedding_words():
+    data = json.dumps(dict(artifact(), fit_audio={"encoder": "cuda_graph", "buckets_s": [2., 30.]})).encode()
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.return_value = torch.eye(3)
+    for graph in (None, Mock(keep_tokens=False, buckets=[2., 30.]), Mock(keep_tokens=True, buckets=[4., 30.])):
+        with pytest.raises(ValueError, match="audio buckets"):
+            LocalRetriever(embedder, graph, data, POOL, INFO)
+    embedder.encode_texts.assert_not_called()
+    LocalRetriever(embedder, Mock(keep_tokens=True, buckets=[2., 30.]), data, POOL, INFO)
+    embedder.encode_texts.assert_called_once()
+
+
 def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms():
     def row(identifier, *words):
         return {"id": identifier, "recording_id": identifier, "custom": {"hotwords": words}}, b""
@@ -114,7 +177,10 @@ def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms
         disjoint_pool(source + [({"id": "alias", "recording_id": "fit"}, b"")], {"fit"})
 
 
-def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch):
+@pytest.mark.parametrize("serving_buckets,length_aware,zlpr", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch, serving_buckets, length_aware, zlpr):
     words = [f"word{number:03d}" for number in range(CANDIDATES)]
     full = ["private", *words]
     source = "example:train"
@@ -142,6 +208,9 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     embedder.encode_texts.side_effect = lambda vocabulary: torch.eye(len(vocabulary), CANDIDATES)
     pooled = torch.ones(2, CANDIDATES)
     embedder.encode_audio_tokens.return_value = pooled, pooled[:, None], torch.ones(2, 1, dtype=torch.bool)
+    graph = Mock(keep_tokens=True, buckets=[2., 30.])
+    graph.encode_token_batch.return_value = embedder.encode_audio_tokens.return_value
+    monkeypatch.setattr(training, "GraphAudioEncoder", Mock(return_value=graph))
     monkeypatch.setattr(training, "GemmaEmbedder", Mock(return_value=embedder))
     for name, constant in [("adapter", "V3_SHA256"), ("model.safetensors", "GEMMA_SHA256")]:
         (tmp_path / name).write_bytes(name.encode())
@@ -149,18 +218,48 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     output = tmp_path / "result"
     training.train(SimpleNamespace(catalog=None, roots=None, gemma_base=tmp_path, v3_adapter=tmp_path / "adapter",
                                    language="en", samples=2, seed=980, epochs=1, output=output,
-                                   disjoint_fit_pool=True, competitive=True))
+                                   disjoint_fit_pool=True, competitive=True, serving_buckets=serving_buckets,
+                                   length_aware=length_aware, zlpr=zlpr))
     embedder.encode_texts.assert_called_once_with(words)
     pool = (output / "pool.txt").read_bytes()
     data = (output / "reranker.json").read_bytes()
     record = json.loads(data)
+    assert record.get("fit_loss") == ("zlpr" if zlpr else None)
+    if serving_buckets:
+        graph.validate.assert_called_once()
+        graph.encode_token_batch.assert_called_once_with([1, 2])
+        embedder.encode_audio_tokens.assert_not_called()
+        assert record["fit_audio"] == {"encoder": "cuda_graph", "buckets_s": graph.buckets}
+    else:
+        training.GraphAudioEncoder.assert_not_called()
+        assert "fit_audio" not in record
     assert pool.decode().splitlines() == full
     assert record["fit_pool"]["recordings_with_positive_candidate"] == 1
     fitting = ("\n".join(words) + "\n").encode()
     assert record["fit_pool"]["sha256"] == hashlib.sha256(fitting).hexdigest()
-    assert GemmaReranker.load(data, pool, record).competitive
+    loaded = GemmaReranker.load(data, pool, record, graph=graph if serving_buckets else None)
+    assert loaded.competitive and loaded.length_aware == length_aware
+    assert record["schema"] == (SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA)
     with pytest.raises(ValueError, match="model or pool"):
         GemmaReranker.load(data, fitting, record)
+
+
+def test_bucketed_training_owns_replayed_outputs_and_pads_mixed_lengths():
+    graph = object.__new__(GraphAudioEncoder)
+    pooled, hidden, mask = torch.zeros(1, 2), torch.zeros(1, 4, 2), torch.zeros(1, 4, dtype=torch.bool)
+
+    def replay(wave):
+        length = len(wave)
+        mask.zero_()
+        mask[0, 1:length] = True
+        return pooled.fill_(length), hidden.fill_(length)[:, :length], mask[:, :length]
+
+    graph.encode_tokens = replay
+    features, tokens, valid = graph.encode_token_batch([np.zeros(4), np.zeros(2), np.zeros(3)])
+    replay(np.zeros(1))
+    assert features.tolist() == [[4, 4], [2, 2], [3, 3]]
+    assert tokens[:, :, 0].tolist() == [[4, 4, 4, 4], [2, 2, 0, 0], [3, 3, 3, 0]]
+    assert valid.tolist() == [[False, True, True, True], [False, True, False, False], [False, True, True, False]]
 
 
 def test_training_uses_observed_shortlist_and_empty_negatives_only():
@@ -182,14 +281,18 @@ def test_training_uses_observed_shortlist_and_empty_negatives_only():
         training_batches(embedder, [items[0], items[0]], words, report)
 
 
-@pytest.mark.parametrize("use_graph", [True, False])
-def test_one_encoding_per_request_and_cached_texts(use_graph):
+@pytest.mark.parametrize("use_graph,length_aware", [(True, False), (False, False), (True, True)])
+def test_one_encoding_per_request_and_cached_texts(use_graph, length_aware):
     embedder = Mock(device="cpu")
     embedder.encode_texts.return_value = torch.eye(3)
     graph = Mock() if use_graph else None
     encoder = graph.encode_tokens if use_graph else embedder.encode_audio_tokens
     encoder.return_value = torch.tensor([[0.2, 0.1, 0.3]]), torch.eye(3)[None], torch.ones(1, 3, dtype=torch.bool)
-    retriever = LocalRetriever(embedder, graph, json.dumps(artifact()).encode(), POOL, INFO)
+    data = artifact()
+    if length_aware:
+        model = GemmaReranker(length_aware=True)
+        data.update(schema=SPAN_SCHEMA, weights={key: value.tolist() for key, value in model.state_dict().items()})
+    retriever = LocalRetriever(embedder, graph, json.dumps(data).encode(), POOL, INFO)
     wav = np.zeros(16000, dtype=np.float32)
     assert retriever.retrieve(wav, 2, None, True) == [2, 0]
     assert len(retriever.retrieve(wav, 2, None, False)) == 2
