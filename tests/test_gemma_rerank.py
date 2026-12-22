@@ -12,7 +12,8 @@ torch = pytest.importorskip("torch")
 from rag_asr import train_gemma_reranker as training
 from rag_asr.gemma_graph import GraphAudioEncoder
 from rag_asr.gemma_rerank import (
-    CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, SPAN_SCHEMA, GemmaReranker, LocalRetriever, competitor_margin,
+    CANDIDATES, COMPETITIVE_SCHEMA, ORDERED_SCHEMA, SCHEMA, SPAN_SCHEMA, FragmentIndex, GemmaReranker,
+    LocalRetriever, competitor_margin,
     local_features, select, shortlist, span_features, span_widths,
 )
 from rag_asr.train_gemma_reranker import disjoint_pool, training_batches
@@ -95,21 +96,99 @@ def test_span_features_follow_each_candidate_in_a_mixed_batch():
             torch.testing.assert_close(actual[row, candidate, 1:], expected)
 
 
-@pytest.mark.parametrize("competitive,length_aware", [(False, False), (True, False), (True, True)])
-def test_padding_and_prompt_tokens_cannot_affect_rank(competitive, length_aware):
-    model = GemmaReranker(competitive=competitive, length_aware=length_aware)
+def test_order_in_the_winning_span_ignores_the_middle_and_rejects_gaps():
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.return_value = torch.eye(2)
+    index = FragmentIndex(["北京", "京北", "北", "北-北"], embedder)
+    embedder.encode_texts.assert_called_once_with(["北", "京"])
+    ids = torch.arange(4).expand(2, -1)
+    tokens = torch.tensor([[[0., 1.], [1., 0.], [1., 0.], [9., 9.], [0., 1.], [0., 1.], [1., 0.]]])
+    tokens = torch.cat((tokens, tokens.flip(1)))
+    scores = torch.tensor([0., 1., 1., 1., 1., 1., 0.]).expand(2, 4, -1)
+    mask = torch.ones(2, 7, dtype=torch.bool)
+    widths = torch.full_like(ids, 5)
+    order = tokens, index.lookup(ids)
+    spans = span_features(scores, mask, widths, order=order)
+    expected = torch.tensor([[1., 1., 2., .1], [0., 0., -2., .1]])
+    torch.testing.assert_close(spans[0, :2, 4:], expected)
+    torch.testing.assert_close(spans[1, :2, 4:], expected.flip(0))
+    assert not spans[:, 2:, 4:].any()
+    mask[0, 3] = False
+    mask[1, 1:] = False
+    short = span_features(scores, mask, widths, order=order)
+    assert not short[0].any() and not short[1, :, 4:].any()
+    assert torch.isfinite(short).all()
+
+
+def test_ordered_retriever_reuses_vocabulary_and_audio_encoding():
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.side_effect = [torch.eye(3), torch.randn(6, 3)]
+    graph = Mock()
+    graph.encode_tokens.return_value = (torch.tensor([[.1, .4, .2]]), torch.randn(1, 6, 3),
+                                        torch.ones(1, 6, dtype=torch.bool))
+    model = GemmaReranker(ordered=True)
+    data = dict(artifact(), schema=ORDERED_SCHEMA,
+                weights={key: value.tolist() for key, value in model.state_dict().items()})
+    retriever = LocalRetriever(embedder, graph, json.dumps(data).encode(), POOL, INFO)
+    assert retriever.model.ordered and retriever.model.competitive and retriever.model.length_aware
+    assert sorted(retriever.retrieve(None, 3, None, False)) == [0, 1, 2]
+    assert retriever.retrieve(None, 2, None, True) == [1, 2]
+    assert graph.encode_tokens.call_count == 2
+    assert embedder.encode_texts.call_count == 2
+    with pytest.raises(ValueError, match="span features"):
+        model.rank(*graph.encode_tokens.return_value, torch.eye(3), retriever.widths)
+
+
+def test_order_features_reach_training_and_serving_in_the_same_candidate_order():
+    words = ["ab", "ba", *(str(number) for number in range(2, CANDIDATES))]
+    embedder = Mock(device="cpu")
+    vocabulary = torch.stack((torch.linspace(0, 1, CANDIDATES), torch.zeros(CANDIDATES)), dim=1)
+    fragments = {"a": [1., 0.], "b": [0., 1.]}
+
+    def encode_texts(texts):
+        if texts == words:
+            return vocabulary
+        return torch.tensor([fragments.get(text, [0., 0.]) for text in texts])
+
+    embedder.encode_texts.side_effect = encode_texts
+    tokens = torch.tensor([[[1., 0.], [1., 0.], [0., 1.], [0., 1.]]])
+    embedder.encode_audio_tokens.return_value = torch.tensor([[1., 0.]]), tokens, torch.ones(1, 4, dtype=torch.bool)
+    item = {"source": "example:train", "id": "first", "hotwords": ["ab"], "audio": 1}
+    report = {"source": item["source"], "ids_sha256": digest_ids([item["id"]])}
+    [batch] = training_batches(embedder, [item], words, report, ordered=True)
+    assert batch[-1][0, -1] == 1
+    torch.testing.assert_close(batch[-2][0, -2:, -4:], torch.tensor([[0., 0., -2., .1], [1., 1., 2., .1]]))
+    model = GemmaReranker(ordered=True)
+    pool = ("\n".join(words) + "\n").encode()
+    data = dict(artifact(), schema=model.schema, pool_size=len(words), pool_sha256=hashlib.sha256(pool).hexdigest(),
+                weights={key: value.tolist() for key, value in model.state_dict().items()})
+    service = LocalRetriever(embedder, None, json.dumps(data).encode(), pool, INFO)
+    captured = []
+    service.model.register_forward_pre_hook(lambda module, features: captured.append(features))
+    service.retrieve(1, 2, None, False)
+    torch.testing.assert_close(captured[0], batch[:-1])
+
+
+@pytest.mark.parametrize("competitive,length_aware,ordered", [
+    (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+])
+def test_padding_and_prompt_tokens_cannot_affect_rank(competitive, length_aware, ordered):
+    model = GemmaReranker(competitive=competitive, length_aware=length_aware, ordered=ordered)
     pooled = torch.tensor([[0.1, 0.2, 0.3]])
     words = torch.eye(3)
     hidden = torch.randn(1, 7, 3)
     mask = torch.ones(1, 7, dtype=torch.bool)
     padded = torch.nn.functional.pad(hidden, (0, 0, 3, 5), value=1000)
     valid = torch.nn.functional.pad(mask, (3, 5))
-    widths = torch.tensor([3, 4, 10]) if length_aware else None
-    indices, logits = model.rank(pooled, hidden, mask, words, widths)
-    pad_indices, pad_logits = model.rank(pooled, padded, valid, words, widths)
+    widths = torch.tensor([3, 4, 10]) if model.length_aware else None
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.return_value = torch.eye(3)
+    fragments = FragmentIndex(["ab", "bc", "ac"], embedder) if ordered else None
+    indices, logits = model.rank(pooled, hidden, mask, words, widths, fragments)
+    pad_indices, pad_logits = model.rank(pooled, padded, valid, words, widths, fragments)
     torch.testing.assert_close(indices, pad_indices)
     torch.testing.assert_close(logits, pad_logits)
-    _, empty = model.rank(pooled, padded, ~torch.ones_like(valid), words, widths)
+    _, empty = model.rank(pooled, padded, ~torch.ones_like(valid), words, widths, fragments)
     assert torch.isneginf(empty).all()
 
 
@@ -177,10 +256,12 @@ def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms
         disjoint_pool(source + [({"id": "alias", "recording_id": "fit"}, b"")], {"fit"})
 
 
-@pytest.mark.parametrize("serving_buckets,length_aware,zlpr", [
-    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+@pytest.mark.parametrize("serving_buckets,length_aware,zlpr,ordered", [
+    (False, False, False, False), (True, False, False, False), (True, True, False, False),
+    (True, True, True, False), (True, True, True, True),
 ])
-def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch, serving_buckets, length_aware, zlpr):
+def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch, serving_buckets, length_aware,
+                                                                 zlpr, ordered):
     words = [f"word{number:03d}" for number in range(CANDIDATES)]
     full = ["private", *words]
     source = "example:train"
@@ -219,8 +300,11 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     training.train(SimpleNamespace(catalog=None, roots=None, gemma_base=tmp_path, v3_adapter=tmp_path / "adapter",
                                    language="en", samples=2, seed=980, epochs=1, output=output,
                                    disjoint_fit_pool=True, competitive=True, serving_buckets=serving_buckets,
-                                   length_aware=length_aware, zlpr=zlpr))
-    embedder.encode_texts.assert_called_once_with(words)
+                                   length_aware=length_aware, zlpr=zlpr, ordered=ordered))
+    assert embedder.encode_texts.call_args_list[0].args == (words,)
+    assert embedder.encode_texts.call_count == 1 + ordered
+    if ordered:
+        assert embedder.encode_texts.call_args.args[0] == ["wor", *(f"{number:03d}" for number in range(CANDIDATES))]
     pool = (output / "pool.txt").read_bytes()
     data = (output / "reranker.json").read_bytes()
     record = json.loads(data)
@@ -239,7 +323,7 @@ def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monk
     assert record["fit_pool"]["sha256"] == hashlib.sha256(fitting).hexdigest()
     loaded = GemmaReranker.load(data, pool, record, graph=graph if serving_buckets else None)
     assert loaded.competitive and loaded.length_aware == length_aware
-    assert record["schema"] == (SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA)
+    assert record["schema"] == (ORDERED_SCHEMA if ordered else SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA)
     with pytest.raises(ValueError, match="model or pool"):
         GemmaReranker.load(data, fitting, record)
 
