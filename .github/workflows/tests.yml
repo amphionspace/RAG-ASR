@@ -22,4 +22,4 @@ jobs:
       - name: Require Gemma service test dependencies
         run: python -c 'import fastapi, httpx, torch'
       - name: Run unit tests
-        run: python -m pytest -q -rs
+        run: python -P -m pytest -q -rs

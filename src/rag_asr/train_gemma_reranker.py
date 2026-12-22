@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import tempfile
@@ -14,14 +15,35 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 from .gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
 from .gemma_rerank import CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, GemmaReranker, local_features, shortlist
 from .hotwords import hotword_dedupe_key, normalize_hotword
-from .utility_data import VERSION, digest_ids
+from .utility_data import VERSION, digest_ids, rows, utility_manifests
 from .utility_pilot import GEMMA_SHA256, V3_SHA256, file_digest, prepare
+
+
+def disjoint_pool(supervisions, fit_ids):
+    """Build candidates from other training recordings, including independently repeated terms."""
+    vocabulary = {}
+    excluded = set()
+    for item, _ in supervisions:
+        identifier = item["id"]
+        if item["recording_id"] != identifier or identifier in excluded:
+            raise ValueError("Invalid training recording identity")
+        if identifier in fit_ids:
+            excluded.add(identifier)
+            continue
+        for value in (item.get("custom") or {}).get("hotwords") or []:
+            word = normalize_hotword(value)
+            if not word:
+                raise ValueError("Empty training hotword")
+            vocabulary.setdefault(hotword_dedupe_key(word), word)
+    if not fit_ids or excluded != fit_ids:
+        raise ValueError("Fitting recordings differ from the training selection")
+    return sorted(word for word in vocabulary.values() if word.isprintable() and "," not in word)
 
 
 @torch.no_grad()
 def training_batches(embedder, dataset, words, report):
     if not report["source"].endswith(":train") or len(words) < CANDIDATES:
-        raise ValueError("Expected a training selection and the full training pool")
+        raise ValueError("Expected a training selection and at least 100 eligible candidates")
     vocabulary = embedder.encode_texts(words).to(embedder.device)
     if len(vocabulary) != len(words) or not torch.isfinite(vocabulary).all():
         raise ValueError("Invalid training vocabulary")
@@ -93,10 +115,17 @@ def train(args):
                          seed=args.seed)
         words = (subset / "vocab.txt").read_text(encoding="utf-8").splitlines()
         words = [word for word in words if word.isprintable() and "," not in word]
+        fit_words = words
+        if args.disjoint_fit_pool:
+            _, _, paths = utility_manifests(catalog, roots, args.language, purpose="train")
+            fit_ids = {item["id"] for item, _ in rows(subset / "supervisions.jsonl.gz")}
+            if len(fit_ids) != args.samples or digest_ids(fit_ids) != report["ids_sha256"]:
+                raise ValueError("Fitting IDs differ from the registered train selection")
+            fit_words = disjoint_pool(rows(paths["supervisions"]), fit_ids)
         cuts = _load_cutset([str(subset / "supervisions.jsonl.gz")], [str(subset / "recordings.jsonl.gz")])
         dataset = UtilityDataset(cuts, language=args.language, split="train")
         embedder = GemmaEmbedder(str(args.gemma_base), adapter_ckpt=str(args.v3_adapter))
-        batches = training_batches(embedder, dataset, words, report)
+        batches = training_batches(embedder, dataset, fit_words, report)
         model = fit(batches, args.seed, args.epochs, competitive=args.competitive)
         stage = Path(temporary) / "fitted"
         stage.mkdir()
@@ -106,6 +135,12 @@ def train(args):
                         training=report, epochs=args.epochs, candidates=CANDIDATES,
                         model_sha256=GEMMA_SHA256, adapter_sha256=V3_SHA256, text_prompt=DEFAULT_TEXT_PROMPT,
                         pool_sha256=file_digest(pool), pool_size=len(words))
+        if args.disjoint_fit_pool:
+            metadata["fit_pool"] = {
+                "source": "train_excluding_fit_recordings", "size": len(fit_words),
+                "sha256": hashlib.sha256(("\n".join(fit_words) + "\n").encode()).hexdigest(),
+                "recordings_with_positive_candidate": sum(int(batch[-1].any(dim=1).sum()) for batch in batches),
+            }
         print(json.dumps(metadata), flush=True)
         weights = {name: value.tolist() for name, value in model.state_dict().items()}
         (stage / "reranker.json").write_text(json.dumps(dict(metadata, weights=weights), allow_nan=False) + "\n")
@@ -120,6 +155,8 @@ def main():
     parser.add_argument("--samples", type=int, default=4096)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--competitive", action="store_true", help="Learn global and time-local competitor margins")
+    parser.add_argument("--disjoint-fit-pool", action="store_true",
+                        help="Build fitting candidates only from training recordings outside the fitting sample")
     parser.add_argument("--seed", type=int, default=980)
     args = parser.parse_args()
     if args.output.exists() or args.epochs < 1:
