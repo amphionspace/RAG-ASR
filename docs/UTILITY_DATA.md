@@ -110,6 +110,27 @@ python scripts/serve_gemma_embed.py --model-path "$GEMMA_BASE" --adapter-ckpt "$
 
 先用完整词找到得分最高的连续窗口。取窗口前后等长的两半，奇数长度时跳过中间位置。用归一化音频 token 的前缀和求两段均值，分别计算与词首、词尾的内积。再计算正序两项之和减去交换两段后的总分，并标记顺序证据是否可用。窗口不足两个 token、没有完整窗口、片段相同或无法拆分时，四项都置零。只对前 100 个候选取片段向量，每句仍做一次 Gemma 编码。这种方法用拼写近似发音，缩写、同音词和不规则拼写需要单独验证。
 
+### 用 Jev 训练逐词核验头
+
+`gemma-local-reranker/5` 复用第三版的 19 个整句和局部特征，冻结原重排头，另训练一个 337 参数的逐词核验头。服务端一次编码音频，两个头各自对同一批 100 个候选打分。将两路 sigmoid 分数相乘后排序和过门限，允许返回空列表。乘积用于排序，未校准为真实概率。在同一门限下，该方法只能压低候选分数，无法挽回初选以外的词。服务端无需 Jev、ASR 初稿或新增接口。
+
+`FIT` 指向用 `--competitive --disjoint-fit-pool --serving-buckets --length-aware --zlpr` 训练的第三版目录。训练环境使用支持 `decision` 的 Transformers 5.26.0 和本地 Qwen-Audio-3.1-Jev Base 导出，加载模型代码前校验导出清单和清单中各文件的 SHA-256。按语言分别运行，`HEADS` 指向新目录。
+
+```bash
+HF_HUB_OFFLINE=1 python -m rag_asr.train_jev_verifier \
+  --catalog "$AUDIO_DATA_CATALOG" --roots "$AUDIO_DATA_ROOTS_FILE" --language "$LANGUAGE" \
+  --gemma-base "$GEMMA_BASE" --v3-adapter "$V3_ADAPTER" --jev-base "$JEV_BASE" \
+  --reranker "$FIT/reranker.json" --pool "$FIT/pool.txt" --output "$HEADS" \
+  --samples 384 --top-k 3 --selection-seed 980 --seeds 980 981 --epochs 10
+HEAD="$HEADS/jev-980.json"
+python scripts/serve_gemma_embed.py --model-path "$GEMMA_BASE" --adapter-ckpt "$V3_ADAPTER" \
+  --cuda-graphs --reranker "$HEAD" --rerank-pool "$FIT/pool.txt"
+```
+
+从 ADC 登记的 `common_voice_zh` 或 `common_voice_en` 的 `retrieval-v1-20261221:train` 还原第三版的 4,096 条拟合录音，从其余训练录音重建拟合词表。核对训练记录、录音 ID 和词表摘要后抽取 384 句。每句按原头得分取前三个词，不补入标注。Jev 只收到音频和逐词问题，`noul` 概率仅在内存中参与训练，未导出逐条标签。开发集只用于评测。
+
+每个种子使用相同候选、初始权重和批次顺序。`labels-*.json` 用原标注训练，`jev-*.json` 用原标注和 Jev 概率的较大值训练，保留所有已有正例。特征标准化折入核验头首层，权重内保存来源、训练参数、抽样摘要及原重排头摘要。训练只覆盖高分候选，服务时还会给排名靠后的候选打分，需检查低分词的漏选。按下一节评测时用实际所选 `HEAD` 计算 `RERANKER_SHA256`，沿用 `FIT/pool.txt`。
+
 ### 开发集对照
 
 使用包含 AmphionEval !220 的 `ae`。在另一个终端中指定相同的 `FIT`、调参集清单及适配器摘要。固定数量的重排对照去掉 `--min-probability`，同卡粗召回对照再加 `--coarse-only`。每次使用新的输出路径。对照轮次使用相同的 `-n` 和录音顺序。
@@ -301,7 +322,7 @@ ae open-audio-llm vllm --supervisions "$SUPERVISIONS" --recordings "$RECORDINGS"
 | Gemma 0.005 + Base | 74.79 / 105.25 | 30.77 / 5.18 |
 | Gemma 0.005 + Tiny | 85.53 / 117.24 | 31.57 / 5.80 |
 
-相对 Gemma 0.005，Base 让 ASR 在 128 句中合计少读 2,082 / 1,701 个 token。对比无提示，中文总错误数相同，英文多错 12 个词。之前单独跑的四组对照中，Base 为 30.93% / 5.25%，无提示为 30.77% / 4.16%。中文样本集中，不能把这批错率与前 768 句直接比较。当前只保留 Base 做离线筛词诊断，两版模型卡均将权重标为 CC BY-NC-SA 4.0。未将输出用作训练标签，未接入实时服务。
+相对 Gemma 0.005，Base 让 ASR 在 128 句中合计少读 2,082 / 1,701 个 token。对比无提示，中文总错误数相同，英文多错 12 个词。之前单独跑的四组对照中，Base 为 30.93% / 5.25%，无提示为 30.77% / 4.16%。中文样本集中，不能把这批错率与前 768 句直接比较。两版模型卡均将权重标为 CC BY-NC-SA 4.0。这批开发集核验输出只用于诊断，未参与训练。Jev 本体未接入实时服务。
 
 ## 历史实验与复现
 
