@@ -1,5 +1,7 @@
 import hashlib
 import json
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -7,11 +9,12 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from rag_asr import train_gemma_reranker as training
 from rag_asr.gemma_rerank import (
     CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, GemmaReranker, LocalRetriever, competitor_margin,
     local_features, select, shortlist,
 )
-from rag_asr.train_gemma_reranker import training_batches
+from rag_asr.train_gemma_reranker import disjoint_pool, training_batches
 from rag_asr.utility_data import digest_ids
 
 
@@ -94,6 +97,70 @@ def test_artifact_bound_to_model_and_pool():
     data["weights"]["attention"][0] = float("nan")
     with pytest.raises(ValueError, match="weights"):
         GemmaReranker.load(json.dumps(data), POOL, INFO)
+
+
+def test_disjoint_fit_pool_keeps_independent_spelling_and_excludes_private_terms():
+    def row(identifier, *words):
+        return {"id": identifier, "recording_id": identifier, "custom": {"hotwords": words}}, b""
+
+    source = [row("fit", "Only here", "WORD", "经纬"), row("empty"),
+              row("other", " word ", "WoRd", "经纬", "bad,entry", "外部")]
+    assert disjoint_pool(iter(source), {"fit", "empty"}) == ["word", "外部", "经纬"]
+    with pytest.raises(ValueError, match="training selection"):
+        disjoint_pool(source, {"missing"})
+    with pytest.raises(ValueError, match="identity"):
+        disjoint_pool(source + [source[0]], {"fit"})
+    with pytest.raises(ValueError, match="identity"):
+        disjoint_pool(source + [({"id": "alias", "recording_id": "fit"}, b"")], {"fit"})
+
+
+def test_disjoint_training_exports_only_the_complete_serving_pool(tmp_path, monkeypatch):
+    words = [f"word{number:03d}" for number in range(CANDIDATES)]
+    full = ["private", *words]
+    source = "example:train"
+    dataset = [{"source": source, "id": "one", "hotwords": ["private", words[0]], "audio": 1},
+               {"source": source, "id": "two", "hotwords": [], "audio": 2}]
+    selected = [({"id": item["id"], "recording_id": item["id"], "custom": item}, b"") for item in dataset]
+    remaining = ({"id": "other", "recording_id": "other", "custom": {"hotwords": words}}, b"")
+
+    def prepare(catalog, roots, language, subset, **kwargs):
+        subset.mkdir()
+        (subset / "vocab.txt").write_text("\n".join(full) + "\n")
+        return {"source": source, "ids_sha256": digest_ids(["one", "two"])}
+
+    contract = Mock()
+    contract.load_catalog.return_value.get.return_value.split.return_value.statistics = {
+        "record_count": 3, "without_hotwords": 1,
+    }
+    monkeypatch.setitem(sys.modules, "audio_data_contract", contract)
+    monkeypatch.setattr(training, "prepare", prepare)
+    monkeypatch.setattr(training, "utility_manifests", Mock(return_value=(None, "train", {"supervisions": "all"})))
+    monkeypatch.setattr(training, "rows", lambda path: iter(selected + [remaining] if path == "all" else selected))
+    monkeypatch.setattr("rag_asr.train._load_cutset", Mock())
+    monkeypatch.setattr("rag_asr.utility_dataset.UtilityDataset", Mock(return_value=dataset))
+    embedder = Mock(device="cpu")
+    embedder.encode_texts.side_effect = lambda vocabulary: torch.eye(len(vocabulary), CANDIDATES)
+    pooled = torch.ones(2, CANDIDATES)
+    embedder.encode_audio_tokens.return_value = pooled, pooled[:, None], torch.ones(2, 1, dtype=torch.bool)
+    monkeypatch.setattr(training, "GemmaEmbedder", Mock(return_value=embedder))
+    for name, constant in [("adapter", "V3_SHA256"), ("model.safetensors", "GEMMA_SHA256")]:
+        (tmp_path / name).write_bytes(name.encode())
+        monkeypatch.setattr(training, constant, training.file_digest(tmp_path / name))
+    output = tmp_path / "result"
+    training.train(SimpleNamespace(catalog=None, roots=None, gemma_base=tmp_path, v3_adapter=tmp_path / "adapter",
+                                   language="en", samples=2, seed=980, epochs=1, output=output,
+                                   disjoint_fit_pool=True, competitive=True))
+    embedder.encode_texts.assert_called_once_with(words)
+    pool = (output / "pool.txt").read_bytes()
+    data = (output / "reranker.json").read_bytes()
+    record = json.loads(data)
+    assert pool.decode().splitlines() == full
+    assert record["fit_pool"]["recordings_with_positive_candidate"] == 1
+    fitting = ("\n".join(words) + "\n").encode()
+    assert record["fit_pool"]["sha256"] == hashlib.sha256(fitting).hexdigest()
+    assert GemmaReranker.load(data, pool, record).competitive
+    with pytest.raises(ValueError, match="model or pool"):
+        GemmaReranker.load(data, fitting, record)
 
 
 def test_training_uses_observed_shortlist_and_empty_negatives_only():
