@@ -19,6 +19,7 @@ SCHEMA = "gemma-local-reranker/1"
 COMPETITIVE_SCHEMA = "gemma-local-reranker/2"
 SPAN_SCHEMA = "gemma-local-reranker/3"
 ORDERED_SCHEMA = "gemma-local-reranker/4"
+VERIFIED_SCHEMA = "gemma-local-reranker/5"
 
 
 def shortlist(pooled, vocabulary):
@@ -149,10 +150,12 @@ def candidate_features(pooled, hidden, mask, vocabulary, widths=None, fragments=
 class GemmaReranker(nn.Module):
     """Learn temporal attention for each candidate and an independent acceptance logit."""
 
-    def __init__(self, *, competitive=False, length_aware=False, ordered=False):
+    def __init__(self, *, competitive=False, length_aware=False, ordered=False, verified=False):
         super().__init__()
+        if verified and ordered:
+            raise ValueError("Verification requires the original span features")
         self.ordered = ordered
-        self.length_aware = length_aware or ordered
+        self.length_aware = length_aware or ordered or verified
         self.competitive = competitive or self.length_aware
         self.schema = SPAN_SCHEMA if length_aware else COMPETITIVE_SCHEMA if competitive else SCHEMA
         if ordered:
@@ -160,11 +163,15 @@ class GemmaReranker(nn.Module):
         self.attention = nn.Parameter(torch.tensor([10., 20., 10.]))
         inputs = 8 + 7 * self.competitive + 4 * self.length_aware + 4 * ordered
         self.classifier = nn.Sequential(nn.Linear(inputs, 16), nn.SiLU(), nn.Linear(16, 1))
+        self.verifier = None
+        if verified:
+            self.schema = VERIFIED_SCHEMA
+            self.verifier = nn.Sequential(nn.Linear(inputs, 16), nn.SiLU(), nn.Linear(16, 1))
 
     @classmethod
     def load(cls, data, pool, info, *, graph=None):
         record = json.loads(data)
-        if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA, SPAN_SCHEMA, ORDERED_SCHEMA):
+        if record.get("schema") not in (SCHEMA, COMPETITIVE_SCHEMA, SPAN_SCHEMA, ORDERED_SCHEMA, VERIFIED_SCHEMA):
             raise ValueError("Unknown reranker schema")
         expected = {"candidates": CANDIDATES, "pool_sha256": hashlib.sha256(pool).hexdigest(),
                     "pool_size": len(pool.splitlines())}
@@ -174,19 +181,19 @@ class GemmaReranker(nn.Module):
             expected[field] = info[field]
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError("Reranker does not match the model or pool")
-        if "fit_audio" in record:
-            if graph is None or not graph.keep_tokens or record["fit_audio"] != {
+        if "fit_audio" in record or record["schema"] == VERIFIED_SCHEMA:
+            if graph is None or not graph.keep_tokens or record.get("fit_audio") != {
                 "encoder": "cuda_graph", "buckets_s": graph.buckets,
             }:
                 raise ValueError("Reranker requires the CUDA graph audio buckets used during fitting")
         model = cls(competitive=record["schema"] == COMPETITIVE_SCHEMA, length_aware=record["schema"] == SPAN_SCHEMA,
-                    ordered=record["schema"] == ORDERED_SCHEMA)
+                    ordered=record["schema"] == ORDERED_SCHEMA, verified=record["schema"] == VERIFIED_SCHEMA)
         model.load_state_dict({key: torch.tensor(value) for key, value in record["weights"].items()})
         if any(not parameter.isfinite().all() for parameter in model.parameters()):
             raise ValueError("Invalid reranker weights")
         return model.eval()
 
-    def forward(self, scores, local, audio_mask, spans=None):
+    def evidence_features(self, scores, local, audio_mask, spans=None):
         valid = audio_mask[:, None, :]
         attention = (local @ self.attention).masked_fill(~valid, -1e4).softmax(dim=-1)
         evidence = (local * attention.unsqueeze(-1)).sum(dim=2)
@@ -203,7 +210,15 @@ class GemmaReranker(nn.Module):
             if spans is None or spans.shape[-1] != (8 if self.ordered else 4):
                 raise ValueError("Length-aware reranking requires candidate span features")
             features = torch.cat((features, spans), dim=-1)
-        return self.classifier(features * 10).squeeze(-1)
+        return features * 10
+
+    def forward(self, scores, local, audio_mask, spans=None):
+        features = self.evidence_features(scores, local, audio_mask, spans)
+        logits = self.classifier(features).squeeze(-1)
+        if self.verifier is None:
+            return logits
+        verification = self.verifier(features).squeeze(-1)
+        return -torch.logaddexp(torch.logaddexp(-logits, -verification), -logits - verification)
 
     def rank(self, pooled, hidden, audio_mask, vocabulary, widths=None, fragments=None):
         indices, features = candidate_features(pooled, hidden, audio_mask, vocabulary, widths, fragments)
