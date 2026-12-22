@@ -8,7 +8,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from rag_asr.gemma_rerank import (
-    CANDIDATES, SCHEMA, GemmaReranker, LocalRetriever, local_features, select, shortlist,
+    CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, GemmaReranker, LocalRetriever, competitor_margin,
+    local_features, select, shortlist,
 )
 from rag_asr.train_gemma_reranker import training_batches
 from rag_asr.utility_data import digest_ids
@@ -23,8 +24,27 @@ def artifact():
                 pool_size=3, weights={key: value.tolist() for key, value in GemmaReranker().state_dict().items()})
 
 
-def test_padding_and_prompt_tokens_cannot_affect_rank():
-    model = GemmaReranker()
+def test_competition_is_local_with_ties_and_multiple_winners():
+    scores = torch.tensor([[[0.8, 0.1, 0.7], [0.3, 0.7, 0.7], [0.2, 0.2, 0.1]]])
+    expected = torch.tensor([[[0.5, -0.6, 0.], [-0.5, 0.5, 0.], [-0.6, -0.5, -0.6]]])
+    torch.testing.assert_close(competitor_margin(scores), expected)
+    torch.testing.assert_close(competitor_margin(scores[:, :1]), torch.zeros_like(scores[:, :1]))
+
+
+def test_competitive_artifact_round_trip():
+    data = artifact()
+    model = GemmaReranker(competitive=True)
+    data.update(schema=COMPETITIVE_SCHEMA, weights={key: value.tolist() for key, value in model.state_dict().items()})
+    loaded = GemmaReranker.load(json.dumps(data), POOL, INFO)
+    assert loaded.competitive
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+    with pytest.raises(ValueError, match="schema"):
+        GemmaReranker.load(json.dumps(dict(data, schema="unexpected")), POOL, INFO)
+
+
+@pytest.mark.parametrize("competitive", [False, True])
+def test_padding_and_prompt_tokens_cannot_affect_rank(competitive):
+    model = GemmaReranker(competitive=competitive)
     pooled = torch.tensor([[0.1, 0.2, 0.3]])
     words = torch.eye(3)
     hidden = torch.randn(1, 7, 3)
@@ -39,8 +59,9 @@ def test_padding_and_prompt_tokens_cannot_affect_rank():
     assert torch.isneginf(empty).all()
 
 
-def test_bounded_shortlist_and_trainable_local_evidence():
-    model = GemmaReranker()
+@pytest.mark.parametrize("competitive", [False, True])
+def test_bounded_shortlist_and_trainable_local_evidence(competitive):
+    model = GemmaReranker(competitive=competitive)
     vocabulary = torch.nn.functional.normalize(torch.randn(110, 8), dim=-1)
     scores, indices = shortlist(torch.randn(2, 8), vocabulary)
     mask = torch.ones(2, 13, dtype=torch.bool)

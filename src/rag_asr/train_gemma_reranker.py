@@ -12,7 +12,7 @@ import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
 
 from .gemma_embed import DEFAULT_TEXT_PROMPT, GemmaEmbedder
-from .gemma_rerank import CANDIDATES, SCHEMA, GemmaReranker, local_features, shortlist
+from .gemma_rerank import CANDIDATES, COMPETITIVE_SCHEMA, SCHEMA, GemmaReranker, local_features, shortlist
 from .hotwords import hotword_dedupe_key, normalize_hotword
 from .utility_data import VERSION, digest_ids
 from .utility_pilot import GEMMA_SHA256, V3_SHA256, file_digest, prepare
@@ -49,13 +49,13 @@ def training_batches(embedder, dataset, words, report):
     return batches
 
 
-def fit(batches, seed, epochs):
+def fit(batches, seed, epochs, *, competitive=False):
     torch.manual_seed(seed)
     generator = random.Random(seed)
     labels = torch.cat([batch[-1] for batch in batches])
     if not labels.any() or labels.all():
         raise ValueError("Need both positive and negative training candidates")
-    model = GemmaReranker().to(labels.device)
+    model = GemmaReranker(competitive=competitive).to(labels.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.008)
     for epoch in range(epochs):
         generator.shuffle(batches)
@@ -97,12 +97,13 @@ def train(args):
         dataset = UtilityDataset(cuts, language=args.language, split="train")
         embedder = GemmaEmbedder(str(args.gemma_base), adapter_ckpt=str(args.v3_adapter))
         batches = training_batches(embedder, dataset, words, report)
-        model = fit(batches, args.seed, args.epochs)
+        model = fit(batches, args.seed, args.epochs, competitive=args.competitive)
         stage = Path(temporary) / "fitted"
         stage.mkdir()
         pool = stage / "pool.txt"
         pool.write_text("\n".join(words) + "\n", encoding="utf-8")
-        metadata = dict(schema=SCHEMA, training=report, epochs=args.epochs, candidates=CANDIDATES,
+        metadata = dict(schema=COMPETITIVE_SCHEMA if args.competitive else SCHEMA,
+                        training=report, epochs=args.epochs, candidates=CANDIDATES,
                         model_sha256=GEMMA_SHA256, adapter_sha256=V3_SHA256, text_prompt=DEFAULT_TEXT_PROMPT,
                         pool_sha256=file_digest(pool), pool_size=len(words))
         print(json.dumps(metadata), flush=True)
@@ -118,6 +119,7 @@ def main():
     parser.add_argument("--language", choices=("zh", "en"), required=True)
     parser.add_argument("--samples", type=int, default=4096)
     parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--competitive", action="store_true", help="Learn global and time-local competitor margins")
     parser.add_argument("--seed", type=int, default=980)
     args = parser.parse_args()
     if args.output.exists() or args.epochs < 1:
